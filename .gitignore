@@ -1,3 +1,7 @@
 __pycache__/
 .hypothesis/
 .pytest_cache/
+rfsa-daemon/target/
+*.egg-info/
+dist/
+build/

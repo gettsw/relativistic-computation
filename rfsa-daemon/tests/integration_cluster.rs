@@ -1,0 +1,108 @@
+//! Three real daemon processes over loopback UDP: concurrent writes, a partition, sub-second
+//! healing, and state that survives both a graceful shutdown and a hard kill.
+mod common;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
+
+use common::{converge, setup, Daemon};
+use serde_json::json;
+
+#[test]
+fn three_daemons_partition_and_heal() {
+    let (peers, dirs) = setup("cluster", 3);
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
+
+    // concurrent conflicting writes: only one withdraw_if of 60 fits, every node agrees which
+    ds[0].write("withdraw_if", "a", 60);
+    ds[1].write("withdraw_if", "a", 60);
+    ds[2].write("deposit", "b", 10);
+    converge(&mut ds, 3, Duration::from_secs(2));
+    assert_eq!(ds[0].state()["balances"], json!({"a": 40, "b": 110}));
+
+    // partition {0, 1} | {2}; both sides keep writing
+    ds[0].block(&[2]);
+    ds[1].block(&[2]);
+    ds[2].block(&[0, 1]);
+    ds[0].write("deposit", "a", 5);
+    ds[2].write("withdraw", "b", 20);
+    sleep(Duration::from_millis(300));
+    let (s0, s2) = (ds[0].state(), ds[2].state());
+    assert_eq!((&s0["delivered"], &s2["delivered"]), (&json!(4), &json!(4)), "partition leaked");
+    assert_ne!(s0["balances"], s2["balances"]);
+
+    // heal: frontier adverts expose the gap, sync closes it
+    for d in &mut ds {
+        d.block(&[]);
+    }
+    let took = converge(&mut ds, 5, Duration::from_secs(1));
+    eprintln!("partition healed in {took:?}");
+    assert_eq!(ds[0].state()["balances"], json!({"a": 45, "b": 90}));
+
+    // graceful shutdown flushes state; a restarted replica comes back with it
+    for d in &mut ds {
+        d.shutdown();
+    }
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
+    let s = r.state();
+    assert_eq!((&s["balances"], &s["delivered"]), (&json!({"a": 45, "b": 90}), &json!(5)));
+    r.shutdown();
+}
+
+#[test]
+fn checkpoint_survives_a_crash() {
+    let (peers, dirs) = setup("crash", 1);
+    let mut d = Daemon::spawn(0, &peers, &dirs[0], &["--checkpoint", "100"]);
+    d.write("deposit", "a", 7);
+    sleep(Duration::from_millis(400)); // a few checkpoint periods
+    d.child.kill().unwrap(); // no shutdown command, no flush
+    d.child.wait().unwrap();
+    #[cfg(unix)]
+    let state = dirs[0].join("state.json");
+    #[cfg(unix)]
+    {
+        // state holds balances: owner-only, and still so after an old world-readable state.json
+        // and a world-readable tmp left by a crash
+        assert_eq!(mode(&state), 0o600);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp = state.with_extension("json.tmp");
+        std::fs::write(&tmp, "{}").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
+    assert_eq!(r.state()["balances"], json!({"a": 107, "b": 100}));
+    r.shutdown();
+    #[cfg(unix)]
+    assert_eq!(mode(&state), 0o600);
+}
+
+/// A node that crashes long before its next checkpoint, after its peer has already folded (filed
+/// away) events the node never saved, must still catch up when it restarts.
+#[test]
+fn crashed_node_catches_up_after_peers_fold() {
+    let (peers, dirs) = setup("rejoin", 2);
+    let never = ["--checkpoint", "600000"];
+    let mut ds: Vec<Daemon> = (0..2).map(|i| Daemon::spawn(i, &peers, &dirs[i], &never)).collect();
+    ds[0].write("deposit", "a", 5);
+    ds[1].write("deposit", "b", 3);
+    converge(&mut ds, 2, Duration::from_secs(2));
+    sleep(Duration::from_millis(300)); // a few adverts and compactions: both events become stable
+    assert_eq!(ds[1].state()["checkpoint"], json!({"a": 105, "b": 103}), "peer hasn't folded yet");
+
+    ds[0].child.kill().unwrap(); // hard crash, and no checkpoint was ever written
+    ds[0].child.wait().unwrap();
+    ds[0] = Daemon::spawn(0, &peers, &dirs[0], &never);
+    ds[1].write("deposit", "a", 1);
+    ds[0].write("deposit", "b", 1);
+    converge(&mut ds, 4, Duration::from_secs(2));
+    assert_eq!(ds[0].state()["balances"], json!({"a": 106, "b": 104}));
+}
+
+#[cfg(unix)]
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
