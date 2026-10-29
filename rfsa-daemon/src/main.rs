@@ -1,0 +1,225 @@
+//! Daemon: one replica per process, peers over UDP, driven in real time by the core scheduler.
+//!
+//!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
+//!               --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10] [--socket PATH]
+//!
+//! --peers lists every node, this one included; a node's id is its position in the list.
+//! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
+//! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
+//!   {"cmd":"write","payload":{"op":"deposit","acct":"a","amt":5}}  -> {"id": ...}
+//!   {"cmd":"state"}                -> {"balances", "checkpoint", "tips", "delivered"}
+//!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
+//!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
+//!   {"cmd":"shutdown"}             -> same as SIGINT / Ctrl-C: flush <data>/state.json, exit
+mod ingress;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use rfsa_daemon::core::ledger::{valid_payload, Balances};
+use rfsa_daemon::core::node::{Action, Ctx, Node, Stats};
+use rfsa_daemon::net::UdpNet;
+use rfsa_daemon::scheduler::Sim;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::UdpSocket;
+use tokio::sync::{broadcast, mpsc};
+
+const USAGE: &str = "usage: rfsa-daemon --id N --peers ADDR,ADDR,... --data DIR --accounts NAME=AMT,... \
+                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH]";
+
+struct Config {
+    id: usize,
+    peers: Vec<SocketAddr>,
+    data: PathBuf,
+    socket: String,
+    accounts: Balances,
+    hb: f64,
+    rtx: f64,
+    fetch_after: f64,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut m = HashMap::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let k = k.strip_prefix("--").ok_or(format!("unexpected argument {k}"))?.to_string();
+        let v = it.next().ok_or(format!("--{k} needs a value"))?;
+        m.insert(k, v);
+    }
+    let get = |k: &str| m.get(k).ok_or(format!("missing --{k}"));
+    let ms = |k: &str, d: f64| m.get(k).map_or(Ok(d), |v| v.parse().map_err(|_| format!("bad --{k}")));
+    let peers = get("peers")?
+        .split(',')
+        .map(|p| p.parse().map_err(|_| format!("bad peer address {p}")))
+        .collect::<Result<Vec<SocketAddr>, _>>()?;
+    let id: usize = get("id")?.parse().map_err(|_| "bad --id")?;
+    if id >= peers.len() {
+        return Err("--id is not a position in --peers".into());
+    }
+    let accounts = get("accounts")?
+        .split(',')
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').ok_or(format!("bad account {kv}, want NAME=AMT"))?;
+            Ok((k.to_string(), v.parse().map_err(|_| format!("bad amount in {kv}"))?))
+        })
+        .collect::<Result<Balances, String>>()?;
+    let data: PathBuf = get("data")?.into();
+    let socket = match m.get("socket") {
+        Some(s) => s.clone(),
+        None if cfg!(windows) => format!(r"\\.\pipe\rfsa-{}", peers[id].port()),
+        None => data.join("rfsa.sock").to_string_lossy().into_owned(),
+    };
+    Ok(Config {
+        id,
+        peers,
+        data,
+        socket,
+        accounts,
+        hb: ms("hb", 50.0)?,
+        rtx: ms("rtx", 200.0)?,
+        fetch_after: ms("fetch-after", 10.0)?,
+    })
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cfg = parse_args().unwrap_or_else(|e| {
+        eprintln!("rfsa-daemon: {e}\n{USAGE}");
+        std::process::exit(2)
+    });
+    if let Err(e) = run(cfg).await {
+        eprintln!("rfsa-daemon: {e}");
+        std::process::exit(1)
+    }
+}
+
+async fn run(cfg: Config) -> io::Result<()> {
+    let n = cfg.peers.len();
+    std::fs::create_dir_all(&cfg.data)?;
+    let state = cfg.data.join("state.json");
+    let mut node = match std::fs::read(&state) {
+        Ok(b) => serde_json::from_slice::<Node>(&b).map_err(io::Error::other)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Node::new(cfg.id, n, cfg.accounts.clone()),
+        Err(e) => return Err(e),
+    };
+    if (node.i, node.n) != (cfg.id, n) {
+        return Err(io::Error::other(format!("{} belongs to node {} of {}", state.display(), node.i, node.n)));
+    }
+
+    let sock = Rc::new(UdpSocket::bind(cfg.peers[cfg.id]).await?);
+    let blocked = Rc::new(RefCell::new(HashSet::new()));
+    let net = UdpNet { sock: sock.clone(), peers: cfg.peers.clone(), blocked: blocked.clone() };
+    let rx = net.clone();
+    let (events, _) = broadcast::channel::<String>(1024);
+    let (req_tx, mut reqs) = mpsc::channel::<ingress::Req>(64);
+    ingress::listen(&cfg.socket, req_tx, events.clone())?;
+    let mut cx = Ctx {
+        sim: Sim::default(),
+        net: Box::new(net),
+        stats: Stats::default(),
+        hook: Box::new(move |_, ev| {
+            let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
+        }),
+        n,
+        fetch_after: cfg.fetch_after,
+        rtx: cfg.rtx,
+        hb: cfg.hb,
+    };
+    node.resume(&mut cx);
+    cx.sim.at(0.0, Action::Advertise(cfg.id));
+    cx.sim.at(25.0, Action::Compact(cfg.id));
+    eprintln!("rfsa-daemon: node {} of {n} on {}, ingress {}", cfg.id, cfg.peers[cfg.id], cfg.socket);
+
+    // simulated ms = wall-clock ms since start, so the core runs unchanged in real time
+    let start = Instant::now();
+    let now = || start.elapsed().as_secs_f64() * 1000.0;
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+    let mut sigint = pin!(tokio::signal::ctrl_c());
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        while let Some(a) = cx.sim.next(now()) {
+            node.handle(a, &mut cx);
+        }
+        let wake = start + Duration::from_secs_f64(cx.sim.peek().unwrap_or(now() + 1000.0) / 1000.0);
+        tokio::select! {
+            _ = tokio::time::sleep_until(wake.into()) => {}
+            r = sock.recv_from(&mut buf) => match r {
+                Ok((len, from)) => {
+                    if let Some((src, msg)) = rx.decode(&buf[..len], from, &node.ledger.base) {
+                        cx.sim.t = now();
+                        node.on_msg(src, msg, &mut cx);
+                    }
+                }
+                // Windows reports an earlier send to a closed port this way; UDP loss is tolerated
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(e) => eprintln!("rfsa-daemon: recv: {e}"),
+            },
+            line = stdin.next_line(), if stdin_open => match line {
+                Ok(Some(l)) => {
+                    cx.sim.t = now();
+                    match command(&l, &mut node, &mut cx, &blocked) {
+                        Some(reply) => println!("{reply}"),
+                        None => break,
+                    }
+                }
+                _ => stdin_open = false, // detached daemon: keep running, signals still work
+            },
+            Some((l, reply)) = reqs.recv() => {
+                cx.sim.t = now();
+                match command(&l, &mut node, &mut cx, &blocked) {
+                    Some(r) => drop(reply.send(r.to_string())), // Err = client already gone
+                    None => break,
+                }
+            }
+            _ = &mut sigint => break,
+        }
+    }
+    save(&node, &state)?;
+    eprintln!("rfsa-daemon: state flushed to {}", state.display());
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&cfg.socket);
+    Ok(())
+}
+
+/// One ingress command and its reply; None means shut down.
+fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<usize>>) -> Option<Value> {
+    let Ok(c) = serde_json::from_str::<Value>(line) else {
+        return Some(json!({"error": "not JSON"}));
+    };
+    Some(match c["cmd"].as_str() {
+        Some("write") if valid_payload(&c["payload"], &node.ledger.base) => {
+            json!({"id": node.emit(c["payload"].clone(), cx)})
+        }
+        Some("write") => json!({"error": "payload needs op deposit|withdraw|withdraw_if, a known acct, amt >= 0"}),
+        Some("state") => {
+            let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
+            tips.sort();
+            json!({"balances": node.balances(), "checkpoint": node.ledger.base, "tips": tips,
+                   "delivered": node.delivered.len()})
+        }
+        Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {
+            Ok(p) => {
+                *blocked.borrow_mut() = p;
+                json!({"ok": true})
+            }
+            Err(_) => json!({"error": "peers must be a list of node ids"}),
+        },
+        Some("shutdown") => return None,
+        _ => json!({"error": "unknown cmd"}),
+    })
+}
+
+/// Write-then-rename, so a crash mid-flush leaves the previous state intact.
+fn save(node: &Node, path: &Path) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(node).map_err(io::Error::other)?)?;
+    std::fs::rename(tmp, path)
+}
