@@ -2,6 +2,7 @@
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
 //!               --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10] [--socket PATH]
+//!               [--checkpoint 30000]
 //!
 //! --peers lists every node, this one included; a node's id is its position in the list.
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
@@ -10,7 +11,10 @@
 //!   {"cmd":"state"}                -> {"balances", "checkpoint", "tips", "delivered"}
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
-//!   {"cmd":"shutdown"}             -> same as SIGINT / Ctrl-C: flush <data>/state.json, exit
+//!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
+//! State is also written to <data>/state.json every --checkpoint ms, so a crash loses at most that.
+// ponytail: each checkpoint rewrites the whole node, including the ever-growing delivered-id set;
+// switch to an append-only log if state.json gets large enough for the rewrite to stall the loop.
 mod ingress;
 
 use std::cell::RefCell;
@@ -32,7 +36,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon --id N --peers ADDR,ADDR,... --data DIR --accounts NAME=AMT,... \
-                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH]";
+                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] [--checkpoint MS]";
 
 struct Config {
     id: usize,
@@ -43,6 +47,7 @@ struct Config {
     hb: f64,
     rtx: f64,
     fetch_after: f64,
+    checkpoint: f64,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -76,6 +81,10 @@ fn parse_args() -> Result<Config, String> {
         None if cfg!(windows) => format!(r"\\.\pipe\rfsa-{}", peers[id].port()),
         None => data.join("rfsa.sock").to_string_lossy().into_owned(),
     };
+    let checkpoint = ms("checkpoint", 30_000.0)?;
+    if !(checkpoint >= 1.0) {
+        return Err("--checkpoint must be at least 1 ms".into());
+    }
     Ok(Config {
         id,
         peers,
@@ -85,7 +94,23 @@ fn parse_args() -> Result<Config, String> {
         hb: ms("hb", 50.0)?,
         rtx: ms("rtx", 200.0)?,
         fetch_after: ms("fetch-after", 10.0)?,
+        checkpoint,
     })
+}
+
+/// Resolves on Ctrl-C / SIGINT, or on SIGTERM (systemd, Docker) where that exists.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -142,7 +167,9 @@ async fn run(cfg: Config) -> io::Result<()> {
     let now = || start.elapsed().as_secs_f64() * 1000.0;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
-    let mut sigint = pin!(tokio::signal::ctrl_c());
+    let mut stop = pin!(stop_signal());
+    let mut checkpoint = tokio::time::interval(Duration::from_secs_f64(cfg.checkpoint / 1000.0));
+    checkpoint.tick().await; // the first tick is immediate; the state on disk is already current
     let mut buf = vec![0u8; 65_536];
     loop {
         while let Some(a) = cx.sim.next(now()) {
@@ -179,7 +206,11 @@ async fn run(cfg: Config) -> io::Result<()> {
                     None => break,
                 }
             }
-            _ = &mut sigint => break,
+            // a failed checkpoint (disk full, ...) is worth a warning, not the process
+            _ = checkpoint.tick() => if let Err(e) = save(&node, &state) {
+                eprintln!("rfsa-daemon: checkpoint: {e}");
+            },
+            _ = &mut stop => break,
         }
     }
     save(&node, &state)?;

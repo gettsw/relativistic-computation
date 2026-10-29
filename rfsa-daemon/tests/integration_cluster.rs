@@ -1,5 +1,5 @@
 //! Three real daemon processes over loopback UDP: concurrent writes, a partition, sub-second
-//! healing, and a graceful shutdown whose flushed state survives a restart.
+//! healing, and state that survives both a graceful shutdown and a hard kill.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -15,10 +15,11 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn spawn(id: usize, peers: &str, data: &Path) -> Self {
+    fn spawn(id: usize, peers: &str, data: &Path, extra: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
             .args(["--id", &id.to_string(), "--peers", peers, "--data", data.to_str().unwrap()])
             .args(["--accounts", "a=100,b=100", "--hb", "50", "--rtx", "200", "--fetch-after", "10"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -71,16 +72,8 @@ fn converge(ds: &mut [Daemon], writes: usize, within: Duration) -> Duration {
 
 #[test]
 fn three_daemons_partition_and_heal() {
-    let socks: Vec<_> = (0..3).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
-    let peers = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect::<Vec<_>>().join(",");
-    drop(socks); // free the ports for the daemons
-    let dirs: Vec<PathBuf> = (0..3)
-        .map(|i| std::env::temp_dir().join(format!("rfsa-it-{}-{i}", std::process::id())))
-        .collect();
-    for d in &dirs {
-        let _ = std::fs::remove_dir_all(d);
-    }
-    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i])).collect();
+    let (peers, dirs) = setup("cluster", 3);
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
 
     // concurrent conflicting writes: only one withdraw_if of 60 fits, every node agrees which
     ds[0].write("withdraw_if", "a", 60);
@@ -112,11 +105,39 @@ fn three_daemons_partition_and_heal() {
     for d in &mut ds {
         d.shutdown();
     }
-    let mut r = Daemon::spawn(0, &peers, &dirs[0]);
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
     let s = r.state();
     assert_eq!((&s["balances"], &s["delivered"]), (&json!({"a": 45, "b": 90}), &json!(5)));
     r.shutdown();
     for d in &dirs {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+#[test]
+fn checkpoint_survives_a_crash() {
+    let (peers, dirs) = setup("crash", 1);
+    let mut d = Daemon::spawn(0, &peers, &dirs[0], &["--checkpoint", "100"]);
+    d.write("deposit", "a", 7);
+    sleep(Duration::from_millis(400)); // a few checkpoint periods
+    d.child.kill().unwrap(); // no shutdown command, no flush
+    d.child.wait().unwrap();
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
+    assert_eq!(r.state()["balances"], json!({"a": 107, "b": 100}));
+    r.shutdown();
+    let _ = std::fs::remove_dir_all(&dirs[0]);
+}
+
+/// `n` free loopback UDP addresses as a --peers list, and an empty data dir per node.
+fn setup(name: &str, n: usize) -> (String, Vec<PathBuf>) {
+    let socks: Vec<_> = (0..n).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let peers = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect::<Vec<_>>().join(",");
+    drop(socks); // free the ports for the daemons
+    let dirs: Vec<PathBuf> = (0..n)
+        .map(|i| std::env::temp_dir().join(format!("rfsa-{name}-{}-{i}", std::process::id())))
+        .collect();
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    (peers, dirs)
 }
