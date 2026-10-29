@@ -192,6 +192,18 @@ impl Node {
         }
     }
 
+    /// Replay one event from a durable log after a restart, in original delivery order. Skips
+    /// what is already delivered (the log may overlap the checkpoint) and, defensively, anything
+    /// whose parents are unknown: peers resend it. Keeps `seq` ahead of this node's own events.
+    pub fn restore(&mut self, ev: CausalEvent, cx: &mut Ctx) {
+        if ev.author == self.i {
+            self.seq = self.seq.max(ev.seq);
+        }
+        if !self.delivered.contains(&ev.id) && ev.parents.iter().all(|p| self.delivered.contains(p)) {
+            self.deliver(ev, cx);
+        }
+    }
+
     // --- sending
     pub fn emit(&mut self, payload: Value, cx: &mut Ctx) -> String {
         self.seq += 1;

@@ -80,6 +80,28 @@ fn checkpoint_survives_a_crash() {
     assert_eq!(mode(&state), 0o600);
 }
 
+/// A node that crashes long before its next checkpoint, after its peer has already folded (filed
+/// away) events the node never saved, must still catch up when it restarts.
+#[test]
+fn crashed_node_catches_up_after_peers_fold() {
+    let (peers, dirs) = setup("rejoin", 2);
+    let never = ["--checkpoint", "600000"];
+    let mut ds: Vec<Daemon> = (0..2).map(|i| Daemon::spawn(i, &peers, &dirs[i], &never)).collect();
+    ds[0].write("deposit", "a", 5);
+    ds[1].write("deposit", "b", 3);
+    converge(&mut ds, 2, Duration::from_secs(2));
+    sleep(Duration::from_millis(300)); // a few adverts and compactions: both events become stable
+    assert_eq!(ds[1].state()["checkpoint"], json!({"a": 105, "b": 103}), "peer hasn't folded yet");
+
+    ds[0].child.kill().unwrap(); // hard crash, and no checkpoint was ever written
+    ds[0].child.wait().unwrap();
+    ds[0] = Daemon::spawn(0, &peers, &dirs[0], &never);
+    ds[1].write("deposit", "a", 1);
+    ds[0].write("deposit", "b", 1);
+    converge(&mut ds, 4, Duration::from_secs(2));
+    assert_eq!(ds[0].state()["balances"], json!({"a": 106, "b": 104}));
+}
+
 #[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777

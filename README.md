@@ -80,16 +80,26 @@ locally:
 | Writes accepted by one machine | about 80,000 per second with 50 clients connected at once |
 | Time for one write, start to confirmation | half a millisecond typical (median) at that load; a few hundredths of a millisecond with a single client |
 | Time to agree again after a network split heals | about 48 ms typical, longest seen about 61 ms |
-| How often each machine saves its journal to disk | every 30 seconds by default (adjustable), and on every clean shutdown |
+| How quickly a new note is safe on disk | within 50 ms, before the machine tells anyone it holds it |
 
 A few notes so the numbers aren't over-read:
 - Each machine handles requests on a single thread, so adding more clients past a few dozen mostly
   adds waiting rather than speed.
 - Healing time is set by the 50 ms "compare notes" interval. A shorter interval heals faster
   but sends more traffic.
-- A save can't be left half-written: the journal goes to a new file that then replaces the old one
-  in a single step. But a crash loses everything since the last save, and today that can stop the
-  crashed machine from catching up again (see [Project status](#project-status)).
+
+### Surviving a crash
+
+Every note a machine receives or writes is added to a log on disk. Before each "compare notes"
+round, every 50 ms, the machine makes sure that log has reached the disk. Only then does it tell the
+others which notes it holds. Every 30 seconds it also saves a full summary and starts the log fresh.
+A summary is never left half-written: it goes to a new file that then replaces the old one in a
+single step.
+
+This order is what makes recovery work. The other machines only file a note away once every
+machine has said it holds it, and a machine only says so once the note is on disk. So after a crash,
+the restarted machine reads its summary, replays its log, and asks the others for anything newer.
+Nothing it needs has been filed away.
 
 ## Quick start
 
@@ -119,8 +129,8 @@ rfsa-daemon --id 2 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data n
 ```
 
 `--data` is the folder where each machine saves its journal. Stop a machine with Ctrl-C; it saves
-before exiting and picks up where it left off when started again. (After a crash rather than a
-clean stop, see [Project status](#project-status).)
+before exiting and picks up where it left off when started again. It also recovers from a crash
+(see [Surviving a crash](#surviving-a-crash)).
 
 **3. Talk to it from Python.**
 
@@ -163,13 +173,10 @@ Run `rfsa-daemon` with no arguments for the full list of options.
 Version 0.1. It works and is tested on Linux and Windows, but it's early. Know these limits
 before relying on it:
 
-- **A crash can leave a machine stuck.** A clean stop (Ctrl-C, or a normal shutdown signal) is
-  safe. But if a machine crashes, it restarts from its last save. Meanwhile, the other machines
-  may already have filed away notes that the crashed machine lost. They can no longer send those
-  notes back, so the restarted machine can't fit newer notes into its tree and stays behind. This
-  is the most important open issue; until it's fixed, treat a crashed machine's data as
-  unrecoverable.
-
+- **The last few milliseconds before a crash can be lost.** A write is confirmed as soon as it's
+  recorded in memory and sent to the others. It's only lost if the machine crashes before its next
+  disk flush (at most 50 ms later) and none of the other machines received it in that time. If any
+  other machine got it, the restarted machine gets it back.
 - **Use it only on a network you trust.** Machines recognise each other by network address, and
   nothing is encrypted. Anyone who can send traffic to those addresses can pretend to be a member.
 - **Records are account balances only** (deposit, withdraw, withdraw-if-funds). General-purpose

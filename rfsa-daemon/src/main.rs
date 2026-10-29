@@ -12,10 +12,12 @@
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
-//! State is also written to <data>/state.json every --checkpoint ms, so a crash loses at most that.
+//! State is checkpointed to <data>/state.json every --checkpoint ms; between checkpoints every
+//! delivered event goes to <data>/events.log, on disk before each frontier advert (see wal.rs).
 // ponytail: each checkpoint rewrites the whole node, including the ever-growing delivered-id set;
-// switch to an append-only log if state.json gets large enough for the rewrite to stall the loop.
+// fold that set into the log too if state.json gets large enough for the rewrite to stall the loop.
 mod ingress;
+mod wal;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -149,14 +151,25 @@ async fn run(cfg: Config) -> io::Result<()> {
         sim: Sim::default(),
         net: Box::new(net),
         stats: Stats::default(),
-        hook: Box::new(move |_, ev| {
-            let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
-        }),
+        hook: Box::new(|_, _| {}), // replay below must not re-log or re-announce
         n,
         fetch_after: cfg.fetch_after,
         rtx: cfg.rtx,
         hb: cfg.hb,
     };
+    let (log, replay) = wal::EventLog::open(&cfg.data.join("events.log"))?;
+    if !replay.is_empty() {
+        eprintln!("rfsa-daemon: replaying {} logged events", replay.len());
+    }
+    for ev in replay {
+        node.restore(ev, &mut cx);
+    }
+    let log = Rc::new(RefCell::new(log));
+    let hook_log = log.clone();
+    cx.hook = Box::new(move |_, ev| {
+        hook_log.borrow_mut().append(ev);
+        let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
+    });
     node.resume(&mut cx);
     cx.sim.at(0.0, Action::Advertise(cfg.id));
     cx.sim.at(25.0, Action::Compact(cfg.id));
@@ -173,6 +186,14 @@ async fn run(cfg: Config) -> io::Result<()> {
     let mut buf = vec![0u8; 65_536];
     loop {
         while let Some(a) = cx.sim.next(now()) {
+            // an advert lets peers fold what it covers: it must not get ahead of the disk
+            if matches!(a, Action::Advertise(_)) {
+                if let Err(e) = log.borrow_mut().sync() {
+                    eprintln!("rfsa-daemon: event log: {e}; not advertising until a checkpoint succeeds");
+                    cx.sim.at(cx.hb, a);
+                    continue;
+                }
+            }
             node.handle(a, &mut cx);
         }
         let wake = start + Duration::from_secs_f64(cx.sim.peek().unwrap_or(now() + 1000.0) / 1000.0);
@@ -207,13 +228,13 @@ async fn run(cfg: Config) -> io::Result<()> {
                 }
             }
             // a failed checkpoint (disk full, ...) is worth a warning, not the process
-            _ = checkpoint.tick() => if let Err(e) = save(&node, &state) {
+            _ = checkpoint.tick() => if let Err(e) = checkpoint_now(&node, &state, &mut log.borrow_mut()) {
                 eprintln!("rfsa-daemon: checkpoint: {e}");
             },
             _ = &mut stop => break,
         }
     }
-    save(&node, &state)?;
+    checkpoint_now(&node, &state, &mut log.borrow_mut())?;
     eprintln!("rfsa-daemon: state flushed to {}", state.display());
     #[cfg(unix)]
     let _ = std::fs::remove_file(&cfg.socket);
@@ -248,9 +269,17 @@ fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<
     })
 }
 
-/// Write-then-rename, so a crash mid-flush leaves the previous state intact. On Unix the file is
-/// owner-only (0600) like the socket: it holds balances. The rename carries the mode over, so an
-/// older world-readable state.json is replaced by a private one on the next save.
+/// Save the whole node, then empty the event log it now covers. A crash in between only leaves
+/// log entries the checkpoint already holds, which replay skips.
+fn checkpoint_now(node: &Node, state: &Path, log: &mut wal::EventLog) -> io::Result<()> {
+    save(node, state)?;
+    log.truncate()
+}
+
+/// Write-then-rename, so a crash mid-flush leaves the previous state intact, with both the file
+/// and the rename on disk before returning (the event log is emptied right after). On Unix the
+/// file is owner-only (0600) like the socket: it holds balances. The rename carries the mode
+/// over, so an older world-readable state.json is replaced by a private one on the next save.
 fn save(node: &Node, path: &Path) -> io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -263,6 +292,10 @@ fn save(node: &Node, path: &Path) -> io::Result<()> {
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     f.write_all(&serde_json::to_vec(node).map_err(io::Error::other)?)?;
+    f.sync_all()?;
     drop(f);
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    #[cfg(unix)] // the rename itself lives in the directory
+    std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }

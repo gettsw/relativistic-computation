@@ -48,4 +48,5 @@ async def main(exe):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    # absolute: newer Pythons on Windows won't launch a bare relative path like a/b/daemon.exe
+    asyncio.run(main(os.path.abspath(sys.argv[1])))
