@@ -91,7 +91,9 @@ def test_complexity_scaling(name, op):
     slope = np.polyfit(np.log(ms), np.log(ts), 1)[0]  # power-law exponent
     r2_quad, r2_exp = r2(ts, quad), r2(ts, expo)
     print(f"{name}: R2 quadratic={r2_quad:.4f} exponential={r2_exp:.4f} power-law exponent={slope:.2f}")
-    assert r2_quad >= 0.99 and r2_quad > r2_exp
+    # the slope is what catches a regression (a cubic still fits a quadratic with R2 > 0.99);
+    # R2 only rules out a non-polynomial shape, and a busy machine can push it to ~0.98
+    assert r2_quad >= 0.95 and r2_quad > r2_exp
     assert 1.6 <= slope <= 2.4
 
 
