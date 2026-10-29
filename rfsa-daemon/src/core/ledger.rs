@@ -23,6 +23,9 @@ pub fn valid_payload(p: &Value, accounts: &Balances) -> bool {
 }
 
 fn apply(bal: &mut Balances, (_, _, _, op, acct, amt): &Entry) {
+    if !matches!(op.as_str(), "deposit" | "withdraw" | "withdraw_if") {
+        return; // a membership vote, or a voided write: no account
+    }
     let b = bal.get_mut(acct).unwrap_or_else(|| panic!("unknown account {acct:?}"));
     match op.as_str() {
         "deposit" => *b += amt,
@@ -48,6 +51,13 @@ impl Ledger {
         let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let amt = p.get("amt").and_then(|v| v.as_i64()).unwrap_or(0);
         self.live.insert(ev.id.clone(), (ev.height, ev.author, ev.id.clone(), s("op"), s("acct"), amt));
+    }
+
+    /// An evicted node's write past its cut: it stays in the order but has no effect.
+    pub fn void(&mut self, eid: &str) {
+        if let Some(e) = self.live.get_mut(eid) {
+            e.3 = "void".into();
+        }
     }
 
     /// Move a stable entry into the checkpoint. Callers fold in canonical order.

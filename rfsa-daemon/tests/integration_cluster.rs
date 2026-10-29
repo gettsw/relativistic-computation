@@ -7,10 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{converge, setup, Daemon};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn three_daemons_partition_and_heal() {
@@ -100,6 +100,48 @@ fn crashed_node_catches_up_after_peers_fold() {
     ds[0].write("deposit", "b", 1);
     converge(&mut ds, 4, Duration::from_secs(2));
     assert_eq!(ds[0].state()["balances"], json!({"a": 106, "b": 104}));
+}
+
+/// With --evict, a node cut off past the timeout is voted out: the other two keep finalizing, its
+/// writes from the cut-off stretch are dropped, and on heal it rejoins from a snapshot. 5,000
+/// events make that snapshot several hundred KB, too big for a datagram: it must go over TCP.
+#[test]
+fn offline_node_is_evicted_and_rejoins() {
+    let (peers, dirs) = setup("evict", 3);
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &["--evict", "300"])).collect();
+    ds[0].block(&[2]);
+    ds[1].block(&[2]);
+    ds[2].block(&[0, 1]);
+    for _ in 0..10 {
+        ds[2].write("withdraw", "a", 50); // never counts: node 2 is evicted before anyone sees it
+    }
+    for _ in 0..2500 {
+        ds[0].write("deposit", "a", 2);
+        ds[1].write("withdraw_if", "b", 3); // 33 fit
+    }
+    let until = |ds: &mut [Daemon], ok: &dyn Fn(&[Value]) -> bool| {
+        let t0 = Instant::now();
+        loop {
+            let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+            if ok(&s) {
+                return;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "stuck: {:#}", json!(s.iter().map(|x| [&x["epoch"], &x["out"], &x["checkpoint"]]).collect::<Vec<_>>()));
+            sleep(Duration::from_millis(5));
+        }
+    };
+    // 0 and 1 vote node 2 out and fold everything without it
+    until(&mut ds[..2], &|s| s.iter().all(|x| x["out"] == json!([2]) && x["checkpoint"] == json!({"a": 5100, "b": 1})));
+
+    for d in &mut ds {
+        d.block(&[]);
+    }
+    until(&mut ds, &|s| s.iter().all(|x| x["epoch"] == 2 && x["out"] == json!([]) && x["balances"] == s[0]["balances"]));
+    let s2 = ds[2].state();
+    assert_eq!(s2["balances"], json!({"a": 5100, "b": 1}));
+    assert!(s2["delivered"].as_u64().unwrap() >= 5000);
+    ds[2].write("deposit", "b", 1); // readmitted: its writes count again
+    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == json!({"a": 5100, "b": 2})));
 }
 
 #[cfg(unix)]

@@ -15,9 +15,10 @@ Driver semantics (what a port needs besides the three core modules):
            (cut = [start, end, side]: links crossing `side` are blocked for start <= t < end) or
            matches a drop rule [kind, src, dst, nth] (the nth such message on that link, from 0)
   writes   [t, node, payload]: node emits payload at time t
+  t_evict  optional, passed to Cluster (eviction off when absent)
   log      every send: [t, kind, src, dst, bytes, body, fate]; body is the event id (event,
            fetch_reply), the requested id (fetch), the tip list (frontier, sync) or the id list
-           (sync_reply); fate is "ok", "cut" or "dropped"
+           (sync_reply), [epoch, checkpoint] (snapshot); fate is "ok", "cut" or "dropped"
 """
 from __future__ import annotations
 
@@ -56,6 +57,12 @@ SCENARIOS = {
         writes=[[20, 0, _w("withdraw_if", 40, "a")], [30, 2, _w("withdraw_if", 30, "a")],
                 [60, 1, _w("deposit", 5, "b")], [90, 3, _w("withdraw", 70, "b")],
                 [150, 0, _w("withdraw_if", 20, "a")], [320, 2, _w("deposit", 1, "a")]]),
+    "evict-rejoin": dict(  # node 2 cut off past t_evict: voted out, its writes voided; rejoins by snapshot
+        n=3, accounts={"acct": 100}, delay=_delay(3, 5, 7), drops=[], cut=[100, 1200, [2]],
+        hb=50, rtx=200, fetch_after=10, until=2500, t_evict=300,
+        writes=[[20, 0, _w("deposit", 10)], [150, 0, _w("withdraw_if", 80)], [160, 2, _w("withdraw", 50)],
+                [170, 1, _w("deposit", 5)], [400, 2, _w("withdraw_if", 60)], [700, 1, _w("withdraw_if", 30)],
+                [2000, 2, _w("deposit", 1)], [2010, 0, _w("withdraw_if", 20)]]),
 }
 
 
@@ -77,7 +84,8 @@ class ScriptNet:
             fate = "ok"
             self.sim.at(self.sc["delay"][src][dst], lambda: deliver(msg))
         body = (msg.id if kind in ("event", "fetch_reply") else [e.id for e in msg] if kind == "sync_reply"
-                else list(msg) if kind in ("frontier", "sync") else msg)
+                else list(msg) if kind in ("frontier", "sync") else [msg["epoch"], msg["base"]] if kind == "snapshot"
+                else msg)
         self.log.append([self.sim.t, kind, src, dst, size, body, fate])
 
 
@@ -89,7 +97,7 @@ def run(sc):
         events[ev.id] = ev
         order[i].append(ev.id)
 
-    cl = Cluster(n, sim, ScriptNet(sim, sc, log), sc["accounts"], sc["fetch_after"], sc["rtx"], hook)
+    cl = Cluster(n, sim, ScriptNet(sim, sc, log), sc["accounts"], sc["fetch_after"], sc["rtx"], hook, sc.get("t_evict"))
     cl.start(sc["hb"], [(i, 25 + i) for i in range(n)])
     for t, i, payload in sc["writes"]:
         sim.at(t, lambda i=i, payload=payload: cl.nodes[i].emit(payload))
@@ -100,7 +108,8 @@ def run(sc):
                 for e in evs],
         nodes=[dict(delivered=order[nd.i], balances=nd.balances(), checkpoint=nd.ledger.base,
                     live=sorted(nd.ledger.live), store=sorted(nd.store), pending=sorted(nd.pending),
-                    tips=sorted(nd.tips), known=[sorted(k) for k in nd.known]) for nd in cl.nodes],
+                    tips=sorted(nd.tips), known=[sorted(k) for k in nd.known], epoch=nd.epoch, out=sorted(nd.out))
+               for nd in cl.nodes],
         stats={k: v for k, v in sorted(cl.stats.items())},
         log=log)
 

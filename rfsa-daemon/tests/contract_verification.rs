@@ -38,6 +38,7 @@ impl Net for ScriptNet {
             Msg::SyncReply(evs) => json!(evs.iter().map(|e| &e.id).collect::<Vec<_>>()),
             Msg::Frontier(t) | Msg::Sync(t) => json!(t),
             Msg::Fetch(pid) => json!(pid),
+            Msg::Snapshot(s) => json!([s.epoch, s.base]),
         };
         let fate = if cut {
             "cut"
@@ -76,6 +77,7 @@ fn run(sc: &Value) -> Value {
         fetch_after: f("fetch_after"),
         rtx: f("rtx"),
         hb: f("hb"),
+        t_evict: sc["t_evict"].as_f64(),
     };
     let accounts = sc["accounts"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap())).collect();
     let mut cl = Cluster::new(cx, &accounts);
@@ -102,6 +104,8 @@ fn run(sc: &Value) -> Value {
                 "pending": sorted(nd.pending.keys()),
                 "tips": sorted(nd.tips.iter().map(|t| &t.0)),
                 "known": nd.known.iter().map(|k| sorted(k.iter())).collect::<Vec<_>>(),
+                "epoch": nd.epoch,
+                "out": nd.out,
             })
         })
         .collect();
@@ -125,7 +129,7 @@ fn golden_contract() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rfsa_sim/contract_golden.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let golden = golden.as_object().unwrap();
-    for name in ["conflict", "lost-parent", "partition-heal"] {
+    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin"] {
         assert!(golden.contains_key(name), "golden file lacks scenario {name}");
     }
     for (name, g) in golden {

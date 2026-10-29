@@ -29,6 +29,10 @@ class Ledger:
         p = ev.payload
         self.live[ev.id] = (ev.height, ev.author, ev.id, p["op"], p.get("acct"), p.get("amt", 0))
 
+    def void(self, eid):
+        """An evicted node's write past its cut: it stays in the order but has no effect."""
+        self.live[eid] = self.live[eid][:OP] + ("void",) + self.live[eid][OP + 1:]
+
     def fold(self, eid):
         """Move a stable entry into the checkpoint. Callers fold in canonical order."""
         apply_entry(self.base, self.live.pop(eid))

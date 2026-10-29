@@ -2,9 +2,13 @@
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
 //!               --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10] [--socket PATH]
-//!               [--checkpoint 30000]
+//!               [--checkpoint 30000] [--evict MS]
 //!
 //! --peers lists every node, this one included; a node's id is its position in the list.
+//! --evict: vote out peers silent that long, so the rest keep finalizing (off by default; see
+//! core/node.py). An evicted node's writes from then on are dropped; it rejoins from a snapshot,
+//! refusing writes until readmitted. With --evict a node also listens for TCP on its peer address:
+//! a snapshot too big for one datagram arrives that way (see net.rs).
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
 //! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
 //!   {"cmd":"write","payload":{"op":"deposit","acct":"a","amt":5}}  -> {"id": ...}
@@ -29,8 +33,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rfsa_daemon::core::ledger::{valid_payload, Balances};
-use rfsa_daemon::core::node::{Action, Ctx, Node, Stats};
-use rfsa_daemon::net::UdpNet;
+use rfsa_daemon::core::node::{Action, Ctx, Msg, Node, Stats};
+use rfsa_daemon::net::{self, UdpNet};
 use rfsa_daemon::scheduler::Sim;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -38,7 +42,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon --id N --peers ADDR,ADDR,... --data DIR --accounts NAME=AMT,... \
-                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] [--checkpoint MS]";
+                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] [--checkpoint MS] [--evict MS]";
 
 struct Config {
     id: usize,
@@ -50,6 +54,7 @@ struct Config {
     rtx: f64,
     fetch_after: f64,
     checkpoint: f64,
+    evict: Option<f64>,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -97,6 +102,7 @@ fn parse_args() -> Result<Config, String> {
         rtx: ms("rtx", 200.0)?,
         fetch_after: ms("fetch-after", 10.0)?,
         checkpoint,
+        evict: m.get("evict").map(|v| v.parse().map_err(|_| "bad --evict")).transpose()?,
     })
 }
 
@@ -142,7 +148,11 @@ async fn run(cfg: Config) -> io::Result<()> {
 
     let sock = Rc::new(UdpSocket::bind(cfg.peers[cfg.id]).await?);
     let blocked = Rc::new(RefCell::new(HashSet::new()));
-    let net = UdpNet { sock: sock.clone(), peers: cfg.peers.clone(), blocked: blocked.clone() };
+    let net = UdpNet { me: cfg.id, sock: sock.clone(), peers: cfg.peers.clone(), blocked: blocked.clone() };
+    let (stream_tx, mut streams) = mpsc::channel::<(usize, Vec<u8>)>(4);
+    if cfg.evict.is_some() {
+        net::listen_streams(cfg.peers.clone(), cfg.id, stream_tx).await?;
+    }
     let rx = net.clone();
     let (events, _) = broadcast::channel::<String>(1024);
     let (req_tx, mut reqs) = mpsc::channel::<ingress::Req>(64);
@@ -156,6 +166,7 @@ async fn run(cfg: Config) -> io::Result<()> {
         fetch_after: cfg.fetch_after,
         rtx: cfg.rtx,
         hb: cfg.hb,
+        t_evict: cfg.evict,
     };
     let (log, replay) = wal::EventLog::open(&cfg.data.join("events.log"))?;
     if !replay.is_empty() {
@@ -203,13 +214,19 @@ async fn run(cfg: Config) -> io::Result<()> {
                 Ok((len, from)) => {
                     if let Some((src, msg)) = rx.decode(&buf[..len], from, &node.ledger.base) {
                         cx.sim.t = now();
-                        node.on_msg(src, msg, &mut cx);
+                        on_peer(src, msg, &mut node, &mut cx, &state, &log);
                     }
                 }
                 // Windows reports an earlier send to a closed port this way; UDP loss is tolerated
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(e) => eprintln!("rfsa-daemon: recv: {e}"),
             },
+            Some((src, bytes)) = streams.recv() => {
+                if let Some(msg) = rx.decode_from(src, &bytes, &node.ledger.base) {
+                    cx.sim.t = now();
+                    on_peer(src, msg, &mut node, &mut cx, &state, &log);
+                }
+            }
             line = stdin.next_line(), if stdin_open => match line {
                 Ok(Some(l)) => {
                     cx.sim.t = now();
@@ -241,12 +258,24 @@ async fn run(cfg: Config) -> io::Result<()> {
     Ok(())
 }
 
+fn on_peer(src: usize, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &Path, log: &RefCell<wal::EventLog>) {
+    let snapshot = matches!(msg, Msg::Snapshot(_));
+    node.on_msg(src, msg, cx);
+    // an installed snapshot replaces the node: the event log no longer matches it
+    if snapshot {
+        if let Err(e) = checkpoint_now(node, state, &mut log.borrow_mut()) {
+            eprintln!("rfsa-daemon: checkpoint: {e}");
+        }
+    }
+}
+
 /// One ingress command and its reply; None means shut down.
 fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<usize>>) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
     };
     Some(match c["cmd"].as_str() {
+        Some("write") if node.out.contains(&node.i) => json!({"error": "evicted: rejoining, try again shortly"}),
         Some("write") if valid_payload(&c["payload"], &node.ledger.base) => {
             json!({"id": node.emit(c["payload"].clone(), cx)})
         }
@@ -255,7 +284,7 @@ fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
             tips.sort();
             json!({"balances": node.balances(), "checkpoint": node.ledger.base, "tips": tips,
-                   "delivered": node.delivered.len()})
+                   "delivered": node.delivered.len(), "epoch": node.epoch, "out": node.out})
         }
         Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {
             Ok(p) => {

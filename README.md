@@ -202,8 +202,12 @@ other computer had received it yet.
 
 ## Current limitations (v0.1)
 
-- **Final answers need every computer.** If one computer is switched off, events stop becoming
-  final and memory use grows until it comes back.
+- **Final answers need every computer, unless you pass `--evict MS`.** Without it, if one
+  computer is switched off, events stop becoming final and memory use grows until it comes back.
+  With it, the others vote out a computer that has been silent that long, as long as more than
+  half remain, and carry on without it. The price: writes it accepted after the others last
+  heard from it are dropped. It rejoins by copying a full snapshot from a peer (over TCP when
+  it is too big for one UDP packet, so `--evict` also needs the TCP port of each peer address).
 - **The list of computers is fixed** when the daemons start. Adding one means restarting all of
   them.
 - **No security between computers.** They recognise each other by network address, and nothing is

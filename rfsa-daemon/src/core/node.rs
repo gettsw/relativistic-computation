@@ -1,9 +1,9 @@
 //! Reference replica: content-addressed causal DAG, local frontiers, pull-based sync.
 //! Line-for-line port of rfsa_sim/core/node.py; see its docstring for the protocol.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::event::{CausalEvent, HASH};
 use super::ledger::{Balances, Ledger};
@@ -18,6 +18,40 @@ pub enum Msg {
     Fetch(String),
     Sync(Vec<String>),
     SyncReply(Vec<CausalEvent>),
+    Snapshot(Box<Snapshot>),
+}
+
+/// (lo, hi, epoch): an author's seqs lo < s < hi are no-ops; hi is None until it votes back in.
+pub type Gap = (u64, Option<u64>, u64);
+
+/// What an evicted node needs to rejoin: a member's whole replicated state.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub epoch: u64,
+    pub out: BTreeSet<usize>,
+    pub void: BTreeMap<usize, Vec<Gap>>,
+    pub base: Balances,
+    pub store: Vec<CausalEvent>, // in insertion order
+    pub delivered: Vec<String>,
+    pub tips: Vec<(String, u64)>,
+    pub max_h: u64,
+    pub top: BTreeMap<usize, u64>,
+}
+
+pub fn quorum(n: usize) -> usize {
+    n / 2 + 1 // any two quorums share a node
+}
+
+/// A peer's membership vote: {"op": "evict", "epoch": k, "out": [[node, seq], ...]}, nodes < n.
+pub fn valid_vote(p: &Value, n: usize) -> bool {
+    let pair = |x: &Value| x[0].as_u64().is_some_and(|j| j < n as u64) && x[1].is_u64();
+    p["op"] == "evict" && p["epoch"].is_u64() && p["out"].as_array().is_some_and(|o| o.iter().all(pair))
+}
+
+/// A vote's out-set, each evicted node with the highest seq the voter had from it.
+fn vote_out(ev: &CausalEvent) -> BTreeMap<usize, u64> {
+    let pairs = ev.payload["out"].as_array().into_iter().flatten();
+    pairs.filter_map(|x| Some((x[0].as_u64()? as usize, x[1].as_u64()?))).collect()
 }
 
 impl Msg {
@@ -29,6 +63,7 @@ impl Msg {
             Msg::Fetch(_) => "fetch",
             Msg::Sync(_) => "sync",
             Msg::SyncReply(_) => "sync_reply",
+            Msg::Snapshot(_) => "snapshot",
         }
     }
 }
@@ -82,6 +117,7 @@ pub struct Ctx {
     pub fetch_after: f64,
     pub rtx: f64,
     pub hb: f64,
+    pub t_evict: Option<f64>, // None: never evict
 }
 
 impl Ctx {
@@ -138,6 +174,24 @@ pub struct Node {
     seq: u64,
     pub known: Vec<HashSet<String>>, // known[j]: unstable ids j is known to hold
     pub ledger: Ledger,
+    #[serde(default)]
+    top: BTreeMap<usize, u64>, // highest seq delivered from each author
+    #[serde(skip)] // 0 = process start, like last_sync
+    heard: BTreeMap<usize, f64>, // when each peer was last heard from
+    #[serde(default)]
+    pub epoch: u64, // membership changes decided so far
+    #[serde(default)]
+    pub out: BTreeSet<usize>, // evicted nodes
+    #[serde(default)]
+    votes: BTreeMap<u64, BTreeMap<usize, CausalEvent>>, // epoch -> voter -> vote event
+    #[serde(default)]
+    my_vote: Option<BTreeSet<usize>>, // out-set this node voted for in the current epoch
+    #[serde(default)]
+    pinned: BTreeSet<usize>, // evicted peers sent a snapshot: hold their events until they're back
+    #[serde(skip)]
+    served: BTreeMap<usize, f64>, // when each was last sent one
+    #[serde(default)]
+    void: BTreeMap<usize, Vec<Gap>>,
 }
 
 impl Node {
@@ -157,6 +211,15 @@ impl Node {
             seq: 0,
             known: vec![HashSet::new(); n],
             ledger: Ledger::new(accounts),
+            top: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            epoch: 0,
+            out: BTreeSet::new(),
+            votes: BTreeMap::new(),
+            my_vote: None,
+            pinned: BTreeSet::new(),
+            served: BTreeMap::new(),
+            void: BTreeMap::new(),
         }
     }
 
@@ -224,10 +287,163 @@ impl Node {
         for j in (0..self.n).filter(|&j| j != self.i) {
             cx.send(self.i, j, Msg::Frontier(tips.clone()), HASH * tips.len() + 8);
         }
+        self.check_members(cx);
+    }
+
+    // --- membership
+    /// Vote out peers silent for longer than t_evict, if enough members remain to decide it.
+    fn check_members(&mut self, cx: &mut Ctx) {
+        let Some(t_evict) = cx.t_evict else { return };
+        if self.my_vote.is_some() || self.out.contains(&self.i) {
+            return;
+        }
+        let mut out = self.out.clone();
+        out.extend((0..self.n).filter(|&j| j != self.i && cx.sim.t - self.heard(j) > t_evict));
+        if out != self.out && self.n - out.len() >= quorum(self.n) {
+            self.vote(out, cx);
+        }
+    }
+
+    fn heard(&self, j: usize) -> f64 {
+        self.heard.get(&j).copied().unwrap_or(0.0)
+    }
+
+    fn vote(&mut self, out: BTreeSet<usize>, cx: &mut Ctx) {
+        let pairs: Vec<Value> = out.iter().map(|&j| json!([j, self.top.get(&j).copied().unwrap_or(0)])).collect();
+        self.my_vote = Some(out);
+        self.emit(json!({"op": "evict", "epoch": self.epoch, "out": pairs}), cx);
+    }
+
+    /// Apply each decided membership change in epoch order; second a peer asking back in.
+    fn tally(&mut self, cx: &mut Ctx) {
+        loop {
+            let vs = self.votes.get(&self.epoch).cloned().unwrap_or_default();
+            let outs: BTreeMap<usize, BTreeSet<usize>> =
+                vs.iter().map(|(&v, ev)| (v, vote_out(ev).into_keys().collect())).collect();
+            let won = outs.values().find(|o| {
+                self.n.saturating_sub(o.len()) >= quorum(self.n)
+                    && (0..self.n).filter(|j| !o.contains(j)).all(|j| outs.get(&j) == Some(*o))
+            });
+            if let Some(o) = won.cloned() {
+                self.decide(o, &vs);
+                continue;
+            }
+            let back = outs.iter().find(|(v, o)| {
+                let mut rest = self.out.clone();
+                rest.remove(v);
+                self.out.contains(v) && **o == rest
+            });
+            if let Some((_, o)) = back.filter(|_| self.my_vote.is_none() && !self.out.contains(&self.i)) {
+                self.vote(o.clone(), cx);
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn decide(&mut self, out: BTreeSet<usize>, vs: &BTreeMap<usize, CausalEvent>) {
+        for &j in out.difference(&self.out) {
+            // only what every voter had seen from j still counts
+            let cut = (0..self.n).filter(|v| !out.contains(v)).map(|v| vote_out(&vs[&v])[&j]).min().unwrap();
+            self.void.entry(j).or_default().push((cut, None, self.epoch));
+            let ids: Vec<String> = (self.ledger.live.iter())
+                .filter(|(eid, e)| e.1 == j && self.store[*eid].1.seq > cut)
+                .map(|(eid, _)| eid.clone())
+                .collect();
+            for eid in ids {
+                self.ledger.void(&eid);
+            }
+        }
+        self.votes.remove(&self.epoch);
+        self.out = out;
+        self.epoch += 1;
+        self.my_vote = None;
+        self.pinned.clear();
+    }
+
+    fn is_void(&self, ev: &CausalEvent) -> bool {
+        let gaps = self.void.get(&ev.author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_none_or(|h| ev.seq < h))
+    }
+
+    /// Send an evicted peer this node's state to rejoin from; hold its events until it is back.
+    fn serve(&mut self, j: usize, cx: &mut Ctx) {
+        self.served.insert(j, cx.sim.t);
+        self.pinned.insert(j);
+        cx.stats.inc("snapshots", 1);
+        let mut store: Vec<&(u64, CausalEvent)> = self.store.values().collect();
+        store.sort_by_key(|(no, _)| *no);
+        let mut delivered: Vec<String> = self.delivered.iter().cloned().collect();
+        delivered.sort();
+        let snap = Snapshot {
+            epoch: self.epoch,
+            out: self.out.clone(),
+            void: self.void.clone(),
+            base: self.ledger.base.clone(),
+            store: store.into_iter().map(|(_, e)| e.clone()).collect(),
+            delivered,
+            tips: self.tips.clone(),
+            max_h: self.max_h,
+            top: self.top.clone(),
+        };
+        let size = snap.store.iter().map(CausalEvent::size).sum::<usize>()
+            + HASH * snap.delivered.len()
+            + 16 * snap.base.len()
+            + 8;
+        cx.send(self.i, j, Msg::Snapshot(Box::new(snap)), size);
+    }
+
+    /// Evicted: replace local state with a member's, then vote this node back in.
+    fn on_snapshot(&mut self, snap: Snapshot, cx: &mut Ctx) {
+        if !snap.out.contains(&self.i)
+            || snap.epoch < self.epoch
+            || (self.out.contains(&self.i) && self.my_vote.is_some())
+        {
+            return;
+        }
+        cx.stats.inc("installs", 1);
+        self.epoch = snap.epoch;
+        self.out = snap.out;
+        self.void = snap.void;
+        self.ledger = Ledger::new(snap.base);
+        self.store.clear();
+        self.votes.clear();
+        self.stored = 0;
+        for ev in snap.store {
+            self.ledger.add(&ev);
+            if self.is_void(&ev) {
+                self.ledger.void(&ev.id);
+            }
+            if ev.payload["op"] == "evict" {
+                let k = ev.payload["epoch"].as_u64().unwrap_or(0);
+                self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+            }
+            self.stored += 1;
+            self.store.insert(ev.id.clone(), (self.stored, ev));
+        }
+        self.delivered = snap.delivered.into_iter().collect();
+        self.tips = snap.tips;
+        self.max_h = snap.max_h;
+        self.top = snap.top;
+        self.pending.clear();
+        self.waiting.clear();
+        self.requested.clear();
+        self.known = vec![HashSet::new(); self.n];
+        self.my_vote = None;
+        self.pinned.clear();
+        self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
+        let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
+        self.vote(back, cx);
     }
 
     // --- receiving
     pub fn on_msg(&mut self, src: usize, msg: Msg, cx: &mut Ctx) {
+        self.heard.insert(src, cx.sim.t);
+        let asked_back = self.votes.get(&self.epoch).is_some_and(|v| v.contains_key(&src));
+        let since = cx.sim.t - self.served.get(&src).copied().unwrap_or(-1e9);
+        if self.out.contains(&src) && !asked_back && since >= cx.rtx {
+            self.serve(src, cx); // evicted and not yet asking back in
+        }
         match msg {
             Msg::Event(ev) => self.on_event(ev, src, "event", cx),
             Msg::FetchReply(ev) => self.on_event(ev, src, "fetch_reply", cx),
@@ -239,6 +455,7 @@ impl Node {
                     self.on_event(ev, src, "sync_reply", cx);
                 }
             }
+            Msg::Snapshot(snap) => self.on_snapshot(*snap, cx),
         }
     }
 
@@ -347,7 +564,21 @@ impl Node {
             self.tips.retain(|(id, _)| !ev.parents.contains(id));
             self.tips.push((ev.id.clone(), ev.height));
             self.max_h = self.max_h.max(ev.height);
+            let top = self.top.entry(ev.author).or_default();
+            *top = (*top).max(ev.seq);
             self.ledger.add(&ev);
+            if ev.payload["op"] == "evict" {
+                let k = ev.payload["epoch"].as_u64().unwrap_or(0);
+                self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+                for g in self.void.get_mut(&ev.author).into_iter().flatten() {
+                    if g.1.is_none() && k > g.2 {
+                        g.1 = Some(ev.seq); // its first vote after eviction: back in
+                    }
+                }
+            }
+            if self.is_void(&ev) {
+                self.ledger.void(&ev.id);
+            }
             (cx.hook)(self.i, &ev);
             for c in self.waiting.remove(&ev.id).unwrap_or_default() {
                 let ready = self.pending.get(&c).is_some_and(|ch| ch.parents.iter().all(|q| self.delivered.contains(q)));
@@ -358,13 +589,23 @@ impl Node {
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
         }
+        self.tally(cx);
     }
 
     // --- housekeeping
     /// Fold the longest stable canonical prefix; folded events leave the store.
     pub fn compact(&mut self, cx: &mut Ctx) {
-        for (h, _, eid, ..) in self.ledger.sorted_live() {
-            if !is_stable(&eid, &self.known, self.i) {
+        let mut out = match &self.my_vote {
+            None => self.out.clone(),
+            Some(v) => self.out.intersection(v).copied().collect(),
+        };
+        out.retain(|j| !self.pinned.contains(j));
+        let pending: Vec<BTreeMap<usize, u64>> =
+            self.votes.get(&self.epoch).map(|vs| vs.values().map(vote_out).collect()).unwrap_or_default();
+        for (h, author, eid, ..) in self.ledger.sorted_live() {
+            let seq = self.store[&eid].1.seq;
+            // a pending vote that hasn't seen this event may still make it void
+            if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
                 break;
             }
             self.ledger.fold(&eid);
