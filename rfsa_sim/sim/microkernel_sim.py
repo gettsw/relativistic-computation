@@ -19,23 +19,12 @@ import numpy as np
 
 from ..agents.base import RFSAAgent
 from ..agents.router import Router
+from ..core.ledger import apply_entry
 from .network import Network
 from .runner import Runner
 
 # entry = (sum(vc), agent, event_id, op, acct, amt, vc): sorts into the canonical order
-SUM, OP, ACCT, AMT, VC = 0, 3, 4, 5, 6
-
-
-def apply_entry(bal: dict, ent: tuple) -> bool:
-    """Apply in place; False only for a rejected withdraw_if."""
-    op, acct, amt = ent[OP], ent[ACCT], ent[AMT]
-    if op == "deposit":
-        bal[acct] += amt
-    elif op == "withdraw" or (op == "withdraw_if" and bal[acct] >= amt):
-        bal[acct] -= amt
-    elif op == "withdraw_if":
-        return False
-    return True
+VC = 6
 
 
 @dataclass(frozen=True)

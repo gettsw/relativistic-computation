@@ -21,8 +21,6 @@ flight. RFSA: LedgerNode + heartbeat noops + ack-driven retransmit.
 from __future__ import annotations
 
 import argparse
-import heapq
-import itertools
 import json
 import random
 import time
@@ -30,8 +28,9 @@ from collections import Counter
 
 import numpy as np
 
-from ..sim.microkernel_sim import Ledger, LedgerNode, apply_entry, ledger_delta
-from .bloom import Bloom
+from ..core.ledger import apply_entry
+from ..core.transport import Sim, Transport
+from ..sim.microkernel_sim import Ledger, LedgerNode, ledger_delta
 
 ACCOUNTS = {"alice": 1000, "bob": 1000}
 SCENARIOS = {  # base ms, mean extra jitter ms, loss
@@ -39,56 +38,8 @@ SCENARIOS = {  # base ms, mean extra jitter ms, loss
     "chaos": dict(base=5.0, jitter=100.0, loss=0.10),
     "severe": dict(base=5.0, jitter=200.0, loss=0.15),
 }
-CAP = 500.0
 WARM = 2000.0  # ms of calm network before load starts (lets Raft elect a leader)
 CALM = dict(base=5.0, jitter=5.0, loss=0.0)
-
-
-class Sim:
-    def __init__(self):
-        self.t, self._q, self._n = 0.0, [], itertools.count()
-
-    def at(self, dt, fn):
-        heapq.heappush(self._q, (self.t + dt, next(self._n), fn))
-
-    def run(self, until):
-        while self._q and self._q[0][0] <= until:
-            self.t, _, fn = heapq.heappop(self._q)
-            fn()
-        self.t = until
-
-
-class Chaos:
-    """cut(src, dst) -> True blocks a link (partition); regions adds `wan` ms between regions."""
-
-    def __init__(self, sim, rng, base, jitter, loss, regions=None, wan=70.0):
-        self.sim, self.rng, self.regions, self.wan = sim, rng, regions, wan
-        self.set(base, jitter, loss)
-        self.sent = self.dropped = self.blocked = self.bytes = 0
-        self.kinds, self.series = Counter(), Counter()  # per message kind; msgs per 100 ms bucket
-        self.cut = None
-        self.tap = None  # tap(msg, src, dst, kind): sees every send, for external accounting
-
-    def set(self, base, jitter, loss):
-        self.base, self.jitter, self.loss = base, jitter, loss
-
-    def send(self, deliver, msg, src=None, dst=None, size=0, kind="msg"):
-        if self.tap:
-            self.tap(msg, src, dst, kind)
-        self.sent += 1
-        self.bytes += size
-        self.kinds[kind] += 1
-        self.series[int(self.sim.t // 100)] += 1
-        if self.cut and self.cut(src, dst):
-            self.blocked += 1
-            return
-        if self.rng.random() < self.loss:
-            self.dropped += 1
-            return
-        d = min(self.base + (self.rng.expovariate(1 / self.jitter) if self.jitter else 0.0), CAP)
-        if self.regions and src % self.regions != dst % self.regions:
-            d += self.wan
-        self.sim.at(d, lambda: deliver(msg))
 
 
 def workload(n, rate, duration, seed, accounts=ACCOUNTS):
@@ -256,7 +207,7 @@ def halves(n):
 def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=None, partition=None):
     """partition=(t0, t1) ms after load start: split the cluster in two halves."""
     sim, rng = Sim(), random.Random(seed + 1)
-    net = Chaos(sim, rng, **CALM, regions=regions)
+    net = Transport(sim, rng, **CALM, regions=regions)
     if partition:
         sim.at(warm + partition[0], lambda: setattr(net, "cut", halves(n)))
         sim.at(warm + partition[1], lambda: setattr(net, "cut", None))
@@ -302,33 +253,29 @@ def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=
 # ------------------------------------------------------------------------------- RFSA
 class BNode(LedgerNode):
     hook = None
-    held = None  # (origin, counter) -> (delivered event, time), kept until stable (anti-entropy only)
-    now = None   # simulated-time source, set by the harness
+    held = None  # (origin, counter) -> delivered event, kept until stable (anti-entropy only)
 
     def _apply(self, e):
         outs = super()._apply(e)
         if self.held is not None:
-            self.held[(e.agent_id, int(e.vector_clock[e.agent_id]))] = (e, self.now())
+            self.held[(e.agent_id, int(e.vector_clock[e.agent_id]))] = e
         self.hook(e)
         return outs
 
 
 def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rtx=200.0,
              regions=None, partition=None, admission=None, track=False, accounts=ACCOUNTS, tap=None,
-             heartbeats=True, sync_after=None, sync_bloom=False, sync_recent=0.0):
+             heartbeats=True, sync_after=None):
     """admission: refuse a client op while its origin's footprint (ledger + held-back + un-acked
     events) is at this size (backpressure).
     track: record each withdraw_if's tentative outcome at its origin, to count reversals.
     sync_after: enable bulk anti-entropy. A node that sees a gap (an event held back, or a peer's ack
     vector ahead of its clock) waits this grace period, then sends its clock to that peer, which
     replies with exactly the retained events past it. Nodes then keep delivered events until stable
-    and the origin retransmit timer is off (pull-only recovery, like the DAG transport).
-    sync_bloom: the request carries a Bloom filter of the requester's held-back events; the
-    responder skips matches. sync_recent: the responder skips events it delivered less than this
-    many ms ago (probably still in flight to the requester too)."""
+    and the origin retransmit timer is off (pull-only recovery, like the DAG transport)."""
     wall0 = time.perf_counter()
     sim, rng = Sim(), random.Random(seed + 2)
-    net = Chaos(sim, rng, **CALM, regions=regions)
+    net = Transport(sim, rng, **CALM, regions=regions)
     net.tap = tap
     if partition:
         sim.at(warm + partition[0], lambda: setattr(net, "cut", halves(n)))
@@ -350,8 +297,6 @@ def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rt
             r[3] = sim.t
 
     def receive(j, m, src=None):
-        if sync_after is not None:
-            arrive[j].setdefault(m.event_id, sim.t)
         t0 = time.perf_counter()
         nodes[j].receive(m)
         cpu["receive"] += time.perf_counter() - t0
@@ -367,7 +312,6 @@ def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rt
 
     # --- bulk anti-entropy (sync_after is not None)
     last_sync, sstats = {}, Counter()
-    arrive = [{} for _ in range(n)]  # first arrival time of each event id at each node (accounting)
 
     def want_sync(j, p, target):
         """target: a clock j should reach (an ack's clock, or a held-back event's)."""
@@ -379,31 +323,21 @@ def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rt
             return  # gap closed during the grace period, or this node synced recently
         last_sync[j] = sim.t
         sstats["syncs"] += 1
-        bloom = Bloom(list(nd._held), salt=sstats["syncs"]) if sync_bloom else None
-        size = 8 * n + (bloom.nbytes if bloom else 0)
-        sstats["sync_req_bytes"] += size
-        net.send(lambda m, j=j, p=p: on_sync(p, j, m), (nd.clock.copy(), bloom, sim.t), j, p, size, "sync")
+        net.send(lambda c, j=j, p=p: on_sync(p, j, c), nd.clock.copy(), j, p, 8 * n, "sync")
 
-    def on_sync(p, j, msg):
-        c, bloom, t_req = msg
-        batch = sorted((e for (o, k), (e, t) in nodes[p].held.items()
-                        if k > c[o] and not (bloom and e.event_id in bloom)
-                        and not (sync_recent and sim.t - t < sync_recent)),
+    def on_sync(p, j, c):
+        batch = sorted((e for (o, k), e in nodes[p].held.items() if k > c[o]),
                        key=lambda e: (int(e.vector_clock.sum()), e.agent_id))
         sstats["sync_events"] += len(batch)
         if batch:
-            sstats["sync_reply_bytes"] += ev_size * len(batch)
-            net.send(lambda b, j=j, p=p: on_sync_reply(j, p, b), (batch, t_req), p, j,
-                     ev_size * len(batch), "sync_reply")
+            net.send(lambda b, j=j: on_sync_reply(j, b), batch, p, j, ev_size * len(batch), "sync_reply")
 
-    def on_sync_reply(j, p, msg):
-        batch, t_req = msg
+    def on_sync_reply(j, batch):
         nd = nodes[j]
         for e in batch:
             o = e.agent_id
             if e.vector_clock[o] <= nd.clock[o] or e.event_id in nd._held:
                 sstats["sync_dups"] += 1  # had it at request time, or it arrived while the reply was in flight
-                sstats["dup_had" if arrive[j].get(e.event_id, 1e18) < t_req else "dup_inflight"] += 1
             receive(j, e)
 
     def emit(i, payload):
@@ -461,7 +395,7 @@ def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rt
     for i, nd in enumerate(nodes):
         nd.hook, nd.autocompact = hook, False
         if sync_after is not None:
-            nd.held, nd.now = {}, (lambda: sim.t)
+            nd.held = {}
         if heartbeats:  # without them nothing becomes causally stable: the ledger is never compacted
             sim.at(rng.uniform(0, hb), lambda i=i: heartbeat(i))
         sim.at(rng.uniform(0, hb), lambda i=i: ack(i))
@@ -513,8 +447,6 @@ def run_rfsa(n, scen, work, duration, heal, seed, warm=WARM, dmax=3, hb=50.0, rt
                 f"(bound {n * (dmax + 1)}) ledger={mem['live']} pending={mem['pending']} "
                 f"outbox={mem['outbox']}", ok=ok, rejected=rejected[0], reversals=reversals,
                 syncs=sstats["syncs"], sync_events=sstats["sync_events"], sync_dups=sstats["sync_dups"],
-                sync_req_bytes=sstats["sync_req_bytes"], sync_reply_bytes=sstats["sync_reply_bytes"],
-                dup_had=sstats["dup_had"], dup_inflight=sstats["dup_inflight"],
                 conditional=len(tentative), oracle_ok=oracle_ok, mem=mem, series=series, warm=warm,
                 cpu=dict(cpu, wall=time.perf_counter() - wall0),
                 _nodes=nodes, _outbox=outbox, _net=net, _rec=rec, _emitted=emitted)

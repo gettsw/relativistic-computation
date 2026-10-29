@@ -9,6 +9,20 @@ The RFSA side is the replicated ledger (`sim/microkernel_sim.py`): every event i
 peer, each node sends a heartbeat event and an ack vector every 50 ms, and un-acked events are
 retransmitted every 200 ms. The thermodynamic cutoff (`dmax=3`) prunes the causal poset only.
 
+**Reference lock (git tag `reference-v1`).** The DAG replica now lives in `rfsa_sim/core/`
+(`node.py`, `ledger.py`, `prune.py`, `transport.py`) and its behaviour is frozen by
+`rfsa_sim/contract.py` and `contract_golden.json`. Three changes since the runs below:
+- **Removed experiments.** The Bloom and recency sync filters (section 8) and DAG age pruning
+  (`dmax_h`; section 7's pruning table and section 9) are gone. Pruning happens only once an event
+  is stable. The code and its scripts remain at git tag `pre-lock`, and the raw numbers stay in
+  `results/`.
+- **Fetch retries now go round-robin** over peers instead of to a random peer, so nothing in the
+  protocol is random. Single-seed checks moved by about run-to-run noise (p99 ±30 ms, bytes
+  ±11%), with the same convergence.
+- **DAG peak memory was slightly overstated.** A node's own unstable events were counted twice
+  (store + own), about 1/n of stored events. At 160 nodes that is under 1%; at 6 nodes, 7% of
+  peak bytes.
+
 ## 1. Scaling (10 to 160 nodes)
 
 Fixed load of 10 ops/s per node, 3 WAN regions (+70 ms between regions), 10 ms jitter, 1% loss.
@@ -199,7 +213,7 @@ n-dimensional information. A DAG relocates part of it into retained history; it 
 
 ## 7. DAG transport against vector clocks with the same recovery (20 nodes, 300 ops/s)
 
-`python -m rfsa_sim.benchmarks.dag_transport fetch|pruning|partition`. Both transports live in the
+`python -m rfsa_sim.benchmarks.dag_transport fetch|partition` (`pruning` was removed at the reference lock). Both transports live in the
 harness; the core is untouched. Three variants run the same workload on the same network:
 
 - **VC:** vector clocks with each origin retransmitting its un-acked backlog on a 200 ms timer.
@@ -287,6 +301,7 @@ be re-delivered.
 
 ## 8. Sync deduplication: Bloom filter vs skipping recent events (20 nodes)
 
+*Historical: the script and filters were removed at the reference lock (code at tag `pre-lock`).*
 `python -m rfsa_sim.benchmarks.sync_dedup`. Two filters on the sync responder, for both pull-only
 transports:
 
@@ -342,6 +357,7 @@ setting: use the Bloom filter only while a node is near the frontier, and drop i
 
 ## 9. Pruning-window sensitivity: where compaction stops for good (DAG, 20 nodes)
 
+*Historical: age pruning was removed at the reference lock (code at tag `pre-lock`).*
 `python -m rfsa_sim.benchmarks.pruning_sweep`.
 
 - **Setup:** chaos network, 300 ops/s for 5 s, three seeds.

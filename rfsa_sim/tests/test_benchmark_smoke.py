@@ -3,21 +3,7 @@ import numpy as np
 from rfsa_sim.benchmarks import metadata as md
 from rfsa_sim.benchmarks.content_dag import dag_parents
 from rfsa_sim.benchmarks.dag_transport import run_dag
-
-
-def test_bloom_filter_has_no_false_negatives():
-    from rfsa_sim.benchmarks.bloom import Bloom
-    b = Bloom([f"e{i}" for i in range(500)], salt=3)
-    assert all(f"e{i}" in b for i in range(500))
-    assert sum(f"x{i}" in b for i in range(5000)) < 100  # ~1% target
-
-
-def test_sync_bloom_removes_already_held_duplicates():
-    work = workload(5, 300, 2000, seed=4)
-    vc = run_rfsa(5, SCENARIOS["chaos"], work, 2000, 3000, seed=4, sync_after=150.0, sync_bloom=True)
-    assert vc["ok"] and vc["lost"] == 0 and vc["dup_had"] == 0  # every held event filtered
-    dag = run_dag(5, SCENARIOS["chaos"], work, 2000, 3000, seed=4, fetch_after=150.0, sync_bloom=True)
-    assert dag["ok"] and dag["lost"] == 0
+from rfsa_sim.benchmarks.jitter_test import CALM, SCENARIOS, run_raft, run_rfsa, workload
 
 
 def test_vector_clock_anti_entropy_recovers_pull_only():
@@ -29,15 +15,13 @@ def test_vector_clock_anti_entropy_recovers_pull_only():
     assert lossy["mem"]["outbox"] == 0
 
 
-def test_dag_transport_converges_and_age_pruning_blocks_stability():
+def test_dag_transport_converges_and_prunes_everything_once_stable():
     work = workload(5, 200, 2000, seed=4)
     healed = run_dag(5, CALM, work, 2000, 3000, seed=4, partition=(500, 1500), fetch_after=150.0)
-    assert healed["ok"] and healed["lost"] == 0 and healed["unstable_end"] == 0  # all folded
     lossy = run_dag(5, SCENARIOS["chaos"], work, 2000, 3000, seed=4, fetch_after=150.0)
-    assert lossy["ok"] and lossy["lost"] == 0
-    pruned = run_dag(5, SCENARIOS["chaos"], work, 2000, 3000, seed=4, fetch_after=150.0, dmax_h=3)
-    assert pruned["ok"]                                                # still converges...
-    assert pruned["walk_hit_pruned"] > 0 and pruned["unstable_end"] > 0  # ...but never compacts
+    for r in (healed, lossy):
+        assert r["ok"] and r["lost"] == 0
+        assert r["unstable_end"] == 0 and r["final"] == 0  # all folded; store, known sets empty
 
 
 def test_dag_parents_are_the_frontier_tips():
@@ -46,7 +30,6 @@ def test_dag_parents_are_the_frontier_tips():
     assert dag_parents(np.array([1, 1, 0]), 1, clocks) == [(0, 1)]   # e2 -> e1
     assert dag_parents(np.array([1, 1, 1]), 2, clocks) == [(1, 1)]   # e3 -> e2 only (e1 is implied)
     assert dag_parents(np.array([3, 1, 0]), 0, clocks) == [(0, 2), (1, 1)]  # merge of two branches
-from rfsa_sim.benchmarks.jitter_test import CALM, SCENARIOS, run_raft, run_rfsa, workload
 
 
 def test_metadata_accounting_matches_formula():

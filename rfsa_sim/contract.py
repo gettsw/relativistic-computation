@@ -1,0 +1,127 @@
+"""Behavioural contract for the reference replica (core/node.py, core/ledger.py, core/prune.py).
+
+    python -m rfsa_sim.contract            # check the reference against contract_golden.json
+    python -m rfsa_sim.contract --write    # regenerate it: only for an intended behaviour change
+
+contract_golden.json holds each scenario's inputs and expected output. A port passes when, for
+every scenario, it produces the same JSON value as "expect" from "input". Nothing is random.
+
+Driver semantics (what a port needs besides the three core modules):
+  clock    ms; the event queue runs ties in scheduling order (core/transport.Sim). Node timers
+           are scheduled first, then writes in input order.
+  timers   node i first advertises at t = i and first compacts at t = 25 + i, then every
+           `hb` and every 50 ms respectively
+  network  a message from i to j arrives delay[i][j] ms after it is sent, unless it is cut
+           (cut = [start, end, side]: links crossing `side` are blocked for start <= t < end) or
+           matches a drop rule [kind, src, dst, nth] (the nth such message on that link, from 0)
+  writes   [t, node, payload]: node emits payload at time t
+  log      every send: [t, kind, src, dst, bytes, body, fate]; body is the event id (event,
+           fetch_reply), the requested id (fetch), the tip list (frontier, sync) or the id list
+           (sync_reply); fate is "ok", "cut" or "dropped"
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from collections import Counter
+
+from .core.node import Cluster
+from .core.transport import Sim
+
+GOLDEN = os.path.join(os.path.dirname(__file__), "contract_golden.json")
+
+
+def _delay(n, base, step):  # asymmetric, so nodes see concurrent events in different orders
+    return [[0 if i == j else base + step * ((i + 2 * j) % 3) for j in range(n)] for i in range(n)]
+
+
+def _w(op, amt, acct="acct"):
+    return {"op": op, "acct": acct, "amt": amt}
+
+
+SCENARIOS = {
+    "conflict": dict(  # two withdraw_if race for the same funds; every node must pick the same winner
+        n=3, accounts={"acct": 100}, delay=_delay(3, 5, 7), drops=[], cut=None,
+        hb=50, rtx=200, fetch_after=0, until=600,
+        writes=[[10, 0, _w("withdraw_if", 80)], [10, 1, _w("withdraw_if", 50)], [12, 2, _w("deposit", 30)],
+                [40, 2, _w("withdraw_if", 60)]]),
+    "lost-parent": dict(  # e1 to node 2 lost, then node 2's first fetch lost: retry goes to node 1
+        n=3, accounts={"acct": 100}, delay=_delay(3, 5, 7), drops=[["event", 0, 2, 0], ["fetch", 2, 0, 0]],
+        cut=None, hb=50, rtx=40, fetch_after=5, until=600,
+        writes=[[10, 0, _w("deposit", 10)], [20, 0, _w("withdraw_if", 105)], [30, 1, _w("withdraw", 5)]]),
+    "partition-heal": dict(  # both sides write while split; frontier adverts trigger sync on heal
+        n=4, accounts={"a": 50, "b": 50}, delay=_delay(4, 4, 6), drops=[], cut=[0, 300, [0, 1]],
+        hb=50, rtx=200, fetch_after=10, until=900,
+        writes=[[20, 0, _w("withdraw_if", 40, "a")], [30, 2, _w("withdraw_if", 30, "a")],
+                [60, 1, _w("deposit", 5, "b")], [90, 3, _w("withdraw", 70, "b")],
+                [150, 0, _w("withdraw_if", 20, "a")], [320, 2, _w("deposit", 1, "a")]]),
+}
+
+
+class ScriptNet:
+    def __init__(self, sim, sc, log):
+        self.sim, self.sc, self.log = sim, sc, log
+        self.drops = {tuple(d) for d in sc["drops"]}
+        self.count = Counter()
+
+    def send(self, deliver, msg, src, dst, size, kind):
+        nth = self.count[kind, src, dst]
+        self.count[kind, src, dst] += 1
+        start, end, side = self.sc["cut"] or (0, 0, [])
+        if start <= self.sim.t < end and (src in side) != (dst in side):
+            fate = "cut"
+        elif (kind, src, dst, nth) in self.drops:
+            fate = "dropped"
+        else:
+            fate = "ok"
+            self.sim.at(self.sc["delay"][src][dst], lambda: deliver(msg))
+        body = (msg.id if kind in ("event", "fetch_reply") else [e.id for e in msg] if kind == "sync_reply"
+                else list(msg) if kind in ("frontier", "sync") else msg)
+        self.log.append([self.sim.t, kind, src, dst, size, body, fate])
+
+
+def run(sc):
+    n, sim, log, events = sc["n"], Sim(), [], {}
+    order = [[] for _ in range(n)]
+
+    def hook(i, ev):
+        events[ev.id] = ev
+        order[i].append(ev.id)
+
+    cl = Cluster(n, sim, ScriptNet(sim, sc, log), sc["accounts"], sc["fetch_after"], sc["rtx"], hook)
+    cl.start(sc["hb"], [(i, 25 + i) for i in range(n)])
+    for t, i, payload in sc["writes"]:
+        sim.at(t, lambda i=i, payload=payload: cl.nodes[i].emit(payload))
+    sim.run(sc["until"])
+    evs = sorted(events.values(), key=lambda e: (e.height, e.author, e.id))
+    return dict(
+        events=[dict(id=e.id, author=e.author, seq=e.seq, height=e.height, parents=e.parents, payload=e.payload)
+                for e in evs],
+        nodes=[dict(delivered=order[nd.i], balances=nd.balances(), checkpoint=nd.ledger.base,
+                    live=sorted(nd.ledger.live), store=sorted(nd.store), pending=sorted(nd.pending),
+                    tips=sorted(nd.tips), known=[sorted(k) for k in nd.known]) for nd in cl.nodes],
+        stats={k: v for k, v in sorted(cl.stats.items())},
+        log=log)
+
+
+def build():
+    return {name: dict(input=sc, expect=run(sc)) for name, sc in SCENARIOS.items()}
+
+
+def check():
+    """Names of scenarios whose output differs from the golden file."""
+    with open(GOLDEN) as f:
+        golden = json.load(f)
+    return [name for name, g in golden.items() if json.loads(json.dumps(run(g["input"]))) != g["expect"]]
+
+
+if __name__ == "__main__":
+    if "--write" in sys.argv:
+        with open(GOLDEN, "w") as f:
+            json.dump(build(), f, indent=1)
+        print("wrote", GOLDEN)
+    else:
+        bad = check()
+        print("contract OK" if not bad else f"contract BROKEN: {bad}")
+        sys.exit(1 if bad else 0)
