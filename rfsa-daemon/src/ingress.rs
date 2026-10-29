@@ -54,7 +54,8 @@ where
 pub fn listen(path: &str, tx: mpsc::Sender<Req>, events: broadcast::Sender<String>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path); // stale socket left by a crash
-    let l = tokio::net::UnixListener::bind(path)?;
+    // e.g. WSL can't create sockets on Windows drives (/mnt/c): "Operation not supported"
+    let l = tokio::net::UnixListener::bind(path).map_err(|e| io::Error::new(e.kind(), format!("socket {path}: {e}")))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?; // owner only
     tokio::spawn(async move {
         loop {
