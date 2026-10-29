@@ -1,155 +1,233 @@
 # RFSA
 
-`rfsa-daemon` is a small replicated state machine engine written in Rust. It combines three
-well-established techniques:
+RFSA keeps the same data on several computers at once, with no computer in charge. Each computer
+accepts changes on its own, even while the network between them is broken. When the computers can
+talk again, they swap what they missed and end up with identical data, in about 50 milliseconds on
+one machine.
 
-- a **content-addressed causal DAG** of events,
-- **anti-entropy replication**: peers exchange frontiers and pull whatever they're missing, and
-- **deterministic evaluation** of a single total order on every replica.
-
-Each replica accepts writes locally, without leader election or a synchronous quorum. Replicas
-converge on identical state once they've exchanged events. On one desktop machine a replica
-sustains about 80–85k writes/s on a single event-loop thread, and a healed partition re-converges
-in about 48 ms.
-
-The current state machine is a ledger of account balances with deposit, withdraw and a
-conditional `withdraw_if`. The conditional operation is there on purpose: it's the case where
-coordination-free replication is hard.
+The engine is `rfsa-daemon`, written in Rust. Programs talk to it through `rfsa-client`, a small
+Python library. Right now the data it stores is a set of bank-style account balances, which makes
+it easy to check that every computer agrees.
 
 ---
 
-## Building blocks, and how they're combined
+## The problem
 
-None of the ingredients is new, and this project doesn't claim otherwise. The table shows what is
-borrowed from where.
+Say three computers each keep a copy of the same bank balances. That's useful: if one computer
+dies, the other two still have the data. But copies cause a new problem. When two computers accept
+changes at the same moment, they have to agree on what happened, and in what order.
 
-| Technique | Established in | Role here |
+The usual fix is to pick a **leader**. Every change goes through the leader, and a change only
+counts once a **majority** of computers have stored it. That's how [Raft](https://raft.github.io/),
+the algorithm behind etcd and many databases, works. It keeps everyone in strict agreement, but it
+has a cost:
+
+- If the leader crashes, nothing can be written until a new leader is elected.
+- If the network splits, the smaller side can't write at all. If it splits evenly, *neither* side
+  has a majority, so nobody can write until the network is fixed.
+
+RFSA takes the other side of that trade-off. There's no leader and no voting. Every computer
+accepts writes immediately, and the computers sort out the order afterwards.
+
+## How it works
+
+### 1. Every change is an event that points to its parents
+
+Each change, like "deposit 25 into Alice's account", is stored as an **event**. An event lists the
+newest events its computer had seen when it was created: those are its **parents**. Following
+parent links backwards gives the full history behind any event.
+
+The events and their parent links form a **DAG** (directed acyclic graph). If you've used Git,
+this is the same shape as a commit history: commits point to their parent commits.
+
+### 2. Every event is named by its own hash
+
+An event's id is the **SHA-256 hash** of its contents, parents included, again just like a Git
+commit id. Two useful things follow:
+
+- If anyone changes a single byte of an event, its hash no longer matches its id, so a computer can
+  reject tampered or corrupted events on sight.
+- An id pins down an event's entire history, because the parents' ids are part of what was hashed.
+
+### 3. Computers trade notes every 50 ms
+
+Every 50 ms, each computer tells the others the ids of its newest events (its **frontier**). If a
+computer hears an id it doesn't recognise, it asks for everything it's missing. This is called
+**anti-entropy**. It's also how a network split heals: the first exchange after the connection
+comes back shows each side exactly what the other missed.
+
+### 4. Everyone sorts events the same way
+
+The parent links only order *some* events. If Alice's computer and Bob's computer each write
+something at the same moment, neither event is the other's ancestor, so the graph alone can't say
+which came first.
+
+So every computer sorts all events by the same rule:
+
+1. **height**: an event's height is one more than its highest parent's, so parents always come
+   before their children;
+2. then by **author**, the id number of the computer that wrote it;
+3. then by **hash**, which is unique, so there are never ties.
+
+Every computer applies the events to the balances in that sorted order. Same events, same order,
+same starting balances, so every computer computes exactly the same result, without ever sending
+a message about the order itself.
+
+### 5. Finished events get filed away
+
+Once a computer knows that *every* other computer has an event, nothing new can ever be sorted in
+front of it. The event's effect is then permanent, so it's folded into a saved summary (a
+**checkpoint**) and dropped from memory. That's what keeps memory from growing forever.
+
+## Example: two withdrawals at once
+
+Alice has 100. Two computers each receive "withdraw 80 **if** the money is there" (`withdraw_if`)
+before they've heard from each other:
+
+| Step | Computer A | Computer B |
 |---|---|---|
-| Content addressing (Merkle-style hashes) | Git, IPFS, Merkle DAG stores | An event's id is the SHA-256 of its content, parent ids included. An id names one immutable event and its whole history. |
-| Causal DAG, frontiers | Causal broadcast, CRDT causal-history stores | Each event names the replica's current frontier (its tips) as parents |
-| Anti-entropy | Dynamo, epidemic and gossip protocols | Replicas advertise frontiers every 50 ms; an unknown tip triggers a pull of the missing events |
-| Total order from partial order | Lamport's total order with tie-breaks; DAG-ordering protocols | A fixed sort key turns the causal partial order into one sequence |
-| Deterministic state machine | State machine replication | Every replica applies that sequence to the same initial state |
-| Stability-based garbage collection | Causal stability (as used in pure op-based CRDTs) | An event every replica is known to hold is folded into a checkpoint and dropped |
+| Each accepts its own withdrawal | "yes", sees 20 left | "yes", sees 20 left |
+| They swap events (within about 50 ms) | sorts both: A's first, then B's | sorts both: A's first, then B's |
+| Both replay in that order | A's succeeds; B's finds 20 and has no effect; balance 20 | same: balance 20 |
 
-What the project contributes is the combination, and a careful implementation of it:
+Nobody locked anything and nobody voted, yet both computers made the same decision, and Alice's
+balance never went negative.
 
-- The Rust engine is a line-by-line port of a Python reference model ([`rfsa_sim/`](rfsa_sim)). It
-  reproduces the model's recorded behaviour **byte for byte**: the same event ids, delivery order,
-  balances and message log ([`contract_verification.rs`](rfsa-daemon/tests/contract_verification.rs)).
-- The engine is a single process that recovers from crashes, with measured throughput and
-  recovery numbers.
+### The catch
 
-## The core mechanism
+Look at what B told its client in the first step: "yes". After the swap, that withdrawal turned out
+to have no effect. **A quick "yes" means "recorded", not "final".** An answer becomes final once the
+event is filed away (step 5), and the daemon reports both numbers: `balances` (everything seen so
+far) and `checkpoint` (final).
 
-### From partial order to total order
+This isn't a bug that better engineering could remove. When an operation depends on the current
+state, like "withdraw only if the money is there", a system can give either an instant answer or a
+guaranteed-final answer, but not both. Leader-based systems pick "final" and make you wait. RFSA
+picks "instant" and settles the order afterwards. In simulation, during a 10-second network split,
+0.9% of conditional withdrawals came out differently than first reported (details below). An application using RFSA has to be able to handle that.
 
-Every event records `(author, seq, height, parents, payload)`:
+## How it compares
 
-- `parents` are the ids of the replica's tips when the event was created.
-- `height` is one more than the highest parent's height.
+These comparisons come from the research simulator in [`rfsa_sim/`](rfsa_sim): a Python program
+that models 20–160 computers, network delay and packet loss, measured in simulated milliseconds.
+The full write-up, with every setting, is in
+[`rfsa_sim/benchmarks/RESULTS.md`](rfsa_sim/benchmarks/RESULTS.md). "RFSA" below means the current
+design, called "DAG" there.
 
-The parent links give a **partial order**: *a* precedes *b* if *a* is an ancestor of *b*. Two
-events written concurrently on different replicas are unordered.
+### Against Raft: a 10-second network split
 
-Every replica sorts events by the same key, **(height, author, id)**. Height respects causality,
-because a child is always higher than its parents. Author and the content hash break ties between
-concurrent events. The result is a **strict total order** that every replica computes on its own,
-with no messages exchanged about the order itself.
+20 computers, 300 writes per second, split into two equal halves for 10 seconds, then reconnected.
 
-### Conditional operations without locks
+| | Raft | RFSA |
+|---|---:|---:|
+| writes accepted during the split | 0 of 3,034 | 3,034 of 3,034 (provisionally)\* |
+| time after reconnecting until every write is safely stored on a majority | 1,005 ms | 188 ms |
+| time until every write is on all 20 computers | — | 206 ms |
+| leader elections needed | 2 | 0 |
+| answers that changed after reconnecting | 0 | 0.9% of conditional withdrawals\* |
 
-Take an account holding 100, with two replicas each accepting `withdraw_if 80` before hearing
-from the other. Each replica says yes locally: no lock, no vote. When the events meet, both
-replicas sort them identically, apply them in that order, and the second `withdraw_if` finds 20
-and has no effect. **Every replica rejects the same one.** The invariant that a balance never goes
-below zero through `withdraw_if` holds in the converged state without any consensus round.
+\* Measured with the earlier, vector-clock version of RFSA in the same experiment
+(RESULTS.md section 2). The timing rows are the current design (section 7).
 
-### What this costs: provisional results, and finality
+With an even split, Raft can't accept anything, because neither half has a majority. RFSA keeps
+accepting writes on both sides and catches up about 5× faster afterwards. The price is the last row.
 
-There is no free lunch here. A conditional operation isn't invariant-confluent: two individually
-valid withdrawals can be invalid together. For such operations, no protocol can be both
-coordination-free and immediately final (Bailis et al., *Coordination Avoidance in Database
-Systems*, VLDB 2015; the CALM theorem). RFSA chooses availability and pushes coordination
-**off the write path**:
+### Against vector clocks: same recovery, less traffic
 
-- **A local acknowledgement means "recorded", not "final".** An event with a lower height can still
-  arrive and sort ahead of it, which can change a `withdraw_if` outcome.
-- **An event is final once it's stable,** meaning every replica has advertised holding it or a
-  descendant. From then on no unseen event can sort before it, so it's folded into the
-  checkpoint. The `state` command reports both values: `balances` (provisional, including every
-  event seen so far) and `checkpoint` (final).
-- Finality therefore needs to hear from **every** replica. This is the asynchronous coordination
-  that leader-based systems do synchronously, and it's why an offline replica stalls it (see
-  [Limitations](#limitations-v01)).
+A common way to track "what happened before what" is a **vector clock**: every message carries one
+counter per computer. The simulator ran the same workloads with vector clocks and with RFSA's
+parent hashes, using the same recovery methods.
 
-If a "yes" must never be taken back, use a leader- or quorum-based system.
+| | Vector clocks | RFSA |
+|---|---:|---:|
+| network traffic, 20 computers, whole split-and-heal run | 123 MB | 28 MB |
+| traffic per computer, 160 computers | 10.3 MB/s | 1.8 MB/s |
+| time until a write is safely stored, 99th percentile, 160 computers | 344 ms | 144 ms |
+| healing time after the split | 175 ms | 188 ms |
 
-### Crash recovery
+Healing time is about the same; it comes from the recovery method, not the event format. RFSA
+sends 4–6× less data. Its faster tail comes from an extra repair path: a computer missing one
+event can ask for that event by its hash.
 
-Every delivered event is appended to a write-ahead log (`<data>/events.log`). The log is
-flushed and fsynced **before each frontier advert**. A peer folds an event only after every
-replica has advertised holding it. So anything a peer may already have folded is guaranteed to be
-in a crashed replica's log. Anything not yet advertised hasn't been folded anywhere and comes back
-through anti-entropy. A full checkpoint (`state.json`, write-then-rename with fsync) is taken
-every 30 s and on clean shutdown, and empties the log. A regression test hard-kills a replica
-after its peer has folded the replica's events, and checks that it rejoins.
+### Where it doesn't win
 
-## Performance
+- **Large clusters.** Every computer still trades notes with every other one, so the traffic
+  *each* computer handles grows roughly with the square of the number of computers. It reaches
+  1.8 MB/s per computer at 160 computers, and the design would need gossip-style messaging to go
+  much further.
+- **Metadata size.** Systems like Amazon's Dynamo attach a small fixed-size version (about 48
+  bytes) to each piece of data. RFSA's parent lists grow with the cluster, and at 1,000 computers
+  are estimated at about 30× that.
+- **Conflicts aren't free, they just don't cost CPU.** Every event is replayed the same way, so in
+  simulation (earlier version, section 4) the processing cost per write stayed flat from no
+  conflicts to heavy conflicts. The cost shows up instead as answers that change, like the 0.9%
+  above.
 
-Release build, one replica, clients over the local socket, measured on a single desktop machine
-(Windows 11, and Linux under WSL2 on the same hardware). Reproduce with the command in
-[Checking it yourself](#checking-it-yourself).
+## Performance of the real engine
 
-| Concurrent clients | Writes/s (Windows · Linux) | p50 ack latency | p99 ack latency |
-|---|---|---|---|
-| 1 | 31,227 · 16,988 | 0.025 · 0.047 ms | 0.085 · 0.137 ms |
-| 10 | 77,029 · 63,567 | 0.108 · 0.124 ms | 0.226 · 0.460 ms |
-| 50 | 86,609 · 79,849 | 0.497 · 0.482 ms | 3.6 · 5.8 ms |
+These numbers come from the Rust daemon itself, not the simulator: one release build, on one
+desktop computer, with clients connecting over a local socket. Linux ran under WSL2 on the same
+hardware.
 
-| Partition heal, 3 replicas, 10 rounds | min | median | max |
-|---|---|---|---|
+| Clients at once | Writes per second (Windows / Linux) | Typical time per write (median) | Slow writes (99th percentile) |
+|---:|---:|---:|---:|
+| 1 | 31,227 / 16,988 | 0.025 / 0.047 ms | 0.085 / 0.137 ms |
+| 10 | 77,029 / 63,567 | 0.108 / 0.124 ms | 0.226 / 0.460 ms |
+| 50 | 86,609 / 79,849 | 0.497 / 0.482 ms | 3.6 / 5.8 ms |
+
+| Healing a split between 3 computers, 10 tries | fastest | median | slowest |
+|---|---:|---:|---:|
 | Windows | 47.6 ms | 48.2 ms | 52.0 ms |
-| Linux (WSL2) | 45.7 ms | 47.1 ms | 61.1 ms |
+| Linux | 45.7 ms | 47.1 ms | 61.1 ms |
 
-How to read these:
-- **Throughput is bounded by one thread.** The daemon applies commands on a single event loop.
-  Going from 10 to 50 clients adds 12–26% throughput but about 4× median latency, which is
-  queueing. The tail at 50 clients is that queue.
-- **"Ack" is the local acknowledgement**, sent after the event is applied in memory and
-  broadcast, before it's fsynced or final (see above).
-- **Heal time is set by the advert interval** (`--hb`, 50 ms by default), not by transfer cost.
-  The stopwatch starts before the partition is lifted and stops when all three replicas report
-  identical frontiers, delivered counts and balances.
-- These are single-machine loopback numbers. Cross-machine latency and loss will move them.
+- Each daemon handles commands on a **single thread**. Past about 10 clients, adding more mostly
+  means more waiting in line: going from 10 to 50 clients adds 12–26% throughput but makes the
+  median write about 4× slower.
+- Healing takes about 48 ms because computers trade notes every 50 ms (`--hb`). A shorter
+  interval heals faster but sends more messages.
+- The "time per write" is how long until the daemon says "recorded", not until the write is final.
+- Everything ran on one computer, so there was no real network delay. Across real networks the
+  numbers will be slower.
 
-## Limitations (v0.1)
+## Surviving crashes
 
-- **Compaction and finality need every peer.** Stability requires each replica to have advertised
-  an event, so while any peer is offline nothing new becomes final, and unstable events stay in
-  memory. Failure detection or membership changes would be needed to make progress without it.
-- **Static membership.** The peer list is fixed at start-up. Changing it means restarting every
-  replica with the new list.
-- **A short window before persistence.** Writes are acknowledged before the next log flush, which
-  is at most one advert interval (≤ 50 ms) later. A write is lost only if its replica crashes
-  inside that window **and** no peer received it. Once any peer holds it, the restarted replica
-  gets it back.
-- **No peer authentication or encryption.** Peers are identified by UDP source address, and
-  traffic is plaintext JSON. Run it only on a trusted network.
-- **State grows with history.** The set of delivered event ids is never pruned, and each
-  checkpoint rewrites the whole state.
-- **One state machine.** Only the account ledger is implemented; the operation set is fixed.
+Every event is also appended to a log file on disk. Before each 50 ms note-trade, the computer
+makes sure the log has actually reached the disk, and only then tells the others which events it
+has. Since others file an event away only after *every* computer has said it has it, a computer
+that crashes will always find what it needs in its own log, or can get it back from the others.
+Every 30 seconds it also saves a full checkpoint and starts the log fresh.
+
+A write can only be lost if its computer crashes within about 50 ms of accepting it **and** no
+other computer had received it yet.
+
+## Current limitations (v0.1)
+
+- **Final answers need every computer.** If one computer is switched off, events stop becoming
+  final and memory use grows until it comes back.
+- **The list of computers is fixed** when the daemons start. Adding one means restarting all of
+  them.
+- **No security between computers.** They recognise each other by network address, and nothing is
+  encrypted. Use it only on a network you trust.
+- **History is never fully forgotten.** Each computer remembers every event id it has seen, so
+  that it can spot duplicates, and that list only grows.
+- **Only account balances.** Deposit, withdraw, and withdraw-if-the-money-is-there are the only
+  operations so far.
 
 ## Quick start
 
-Requires [Rust](https://rustup.rs) and Python 3.10+.
+You'll need [Rust](https://rustup.rs) and Python 3.10 or newer.
+
+**1. Build the daemon.**
 
 ```bash
-cd rfsa-daemon && cargo build --release        # binary: target/release/rfsa-daemon
+cd rfsa-daemon && cargo build --release
 ```
 
-Start three replicas, one per terminal. Every replica gets the same `--peers` list and its own
-position in it as `--id`, and all must start with the same `--accounts`:
+The program ends up at `rfsa-daemon/target/release/rfsa-daemon` (with `.exe` on Windows).
+
+**2. Start three computers on your own machine**, one per terminal. Each gets the same `--peers`
+list and its own position in that list as `--id`, starting at 0. All of them must start with the
+same `--accounts`. `--data` is the folder each one saves to.
 
 ```bash
 rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node0 --accounts alice=100,bob=100
@@ -161,7 +239,7 @@ rfsa-daemon --id 1 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data n
 rfsa-daemon --id 2 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node2 --accounts alice=100,bob=100
 ```
 
-Then write on one replica and read from another:
+**3. Write on one, read from another.**
 
 ```bash
 pip install ./rfsa-client
@@ -171,37 +249,36 @@ pip install ./rfsa-client
 import asyncio
 from rfsa_client import Client
 
-# Linux/macOS: <data>/rfsa.sock. Windows: named pipes r"\\.\pipe\rfsa-7000", r"\\.\pipe\rfsa-7001".
+# Linux/macOS: the socket file in each --data folder.
+# Windows: named pipes r"\\.\pipe\rfsa-7000" and r"\\.\pipe\rfsa-7001" for these ports.
 NODE0, NODE1 = "node0/rfsa.sock", "node1/rfsa.sock"
 
 async def main():
     async with await Client.connect(NODE0) as node0, await Client.connect(NODE1) as node1:
-        await node0.write("deposit", "alice", 25)
-        await asyncio.sleep(0.1)                        # let anti-entropy deliver it
-        print((await node1.state())["balances"])        # {'alice': 125, 'bob': 100}
+        await node0.write("deposit", "alice", 25)       # accepted by computer 0 right away
+        await asyncio.sleep(0.1)                        # give it a moment to reach the others
+        print((await node1.state())["balances"])        # computer 1: {'alice': 125, 'bob': 100}
 
 asyncio.run(main())
 ```
 
-`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has `block`
-(which simulates a partition) and `updates()`, a live feed of delivered events. Ctrl-C, SIGTERM or the `shutdown` command saves a
-checkpoint and exits. Run `rfsa-daemon` without arguments for every option.
+`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has
+`state()`, `block(peers)` (pretends the network to those computers is cut, handy for experiments),
+and `updates()`, a live feed of new events. Stop a daemon with Ctrl-C; it saves first and picks up
+where it left off next time. Run `rfsa-daemon` with no arguments to see every option.
 
-## Repository layout
+## What's in this repository
 
-| Path | Contents |
+| Folder | What it is |
 |---|---|
-| [`rfsa-daemon/`](rfsa-daemon) | The Rust engine, its tests and benchmarks |
-| [`rfsa-client/`](rfsa-client) | The asyncio Python client (no dependencies) |
-| [`rfsa_sim/`](rfsa_sim) | The Python reference model and its frozen behavioural contract (`contract_golden.json`) |
+| [`rfsa-daemon/`](rfsa-daemon) | The Rust daemon, its tests and benchmarks |
+| [`rfsa-client/`](rfsa-client) | The Python client (no dependencies) |
+| [`rfsa_sim/`](rfsa_sim) | The Python research simulator. The daemon is checked against it byte for byte |
 
 ## Checking it yourself
 
 ```bash
-python -m rfsa_sim.contract                  # reference model still reproduces its golden output
-cd rfsa-daemon && cargo test                 # contract port, 3-replica cluster, crash recovery, WAL
-cargo test --release --test benchmark_suite -- --ignored --nocapture --test-threads 1   # numbers above
+python -m rfsa_sim.contract                  # the simulator still reproduces its recorded results
+cd rfsa-daemon && cargo test                 # daemon tests: simulator match, 3-computer cluster, crash recovery
+cargo test --release --test benchmark_suite -- --ignored --nocapture --test-threads 1   # the engine numbers above
 ```
-
-CI runs the contract check, `cargo test` and the client test on Linux and Windows for every pull
-request.
