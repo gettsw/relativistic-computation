@@ -1,0 +1,111 @@
+//! Shared by the integration tests and the benchmark: real daemon processes driven over stdin.
+#![allow(dead_code)] // each test file uses a different subset
+
+use std::io::{BufRead, BufReader, Write};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+pub struct Daemon {
+    pub child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Daemon {
+    pub fn spawn(id: usize, peers: &str, data: &Path, extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
+            .args(["--id", &id.to_string(), "--peers", peers, "--data", data.to_str().unwrap()])
+            .args(["--accounts", "a=100,b=100", "--hb", "50", "--rtx", "200", "--fetch-after", "10"])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn rfsa-daemon");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Daemon { child, stdin, stdout }
+    }
+
+    pub fn cmd(&mut self, c: Value) -> Value {
+        writeln!(self.stdin, "{c}").unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("bad reply to {c}: {line:?}"))
+    }
+
+    pub fn write(&mut self, op: &str, acct: &str, amt: i64) {
+        let r = self.cmd(json!({"cmd": "write", "payload": {"op": op, "acct": acct, "amt": amt}}));
+        assert!(r["id"].is_string(), "{r}");
+    }
+
+    pub fn state(&mut self) -> Value {
+        self.cmd(json!({"cmd": "state"}))
+    }
+
+    pub fn block(&mut self, peers: &[usize]) {
+        self.cmd(json!({"cmd": "block", "peers": peers}));
+    }
+
+    pub fn shutdown(&mut self) {
+        writeln!(self.stdin, "{}", json!({"cmd": "shutdown"})).unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // only matters when a test fails mid-way
+    }
+}
+
+/// Polls (every ms) until every daemon has delivered `writes` events with identical tips and
+/// balances; returns how long that took.
+pub fn converge(ds: &mut [Daemon], writes: usize, within: Duration) -> Duration {
+    let t0 = Instant::now();
+    loop {
+        let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+        if s.iter().all(|x| x["delivered"] == writes && x["balances"] == s[0]["balances"] && x["tips"] == s[0]["tips"]) {
+            return t0.elapsed();
+        }
+        assert!(t0.elapsed() < within, "no convergence within {within:?}: {s:#?}");
+        sleep(Duration::from_millis(1));
+    }
+}
+
+/// Per-node data dirs, deleted on drop (also when a test panics). Bind it before the daemons so
+/// they are killed first.
+pub struct Dirs(Vec<PathBuf>);
+
+impl Deref for Dirs {
+    type Target = [PathBuf];
+    fn deref(&self) -> &[PathBuf] {
+        &self.0
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// `n` free loopback UDP addresses as a --peers list, and an empty data dir per node.
+pub fn setup(name: &str, n: usize) -> (String, Dirs) {
+    let socks: Vec<_> = (0..n).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let peers = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect::<Vec<_>>().join(",");
+    drop(socks); // free the ports for the daemons
+    let dirs: Vec<PathBuf> = (0..n)
+        .map(|i| std::env::temp_dir().join(format!("rfsa-{name}-{}-{i}", std::process::id())))
+        .collect();
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    (peers, Dirs(dirs))
+}
