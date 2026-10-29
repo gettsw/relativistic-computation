@@ -493,6 +493,59 @@ networks; `--gate` passed for every run. Raw: `results/jitter_occ_hot.json`, `re
   conflicting ops are all kept and resolved by the deterministic replay, which is a weaker guarantee
   than OCC's serializable validation (a client's tentative outcome can still change, section 2).
 
+## 12. Real daemons under tc netem (5 nodes, Linux)
+
+`python tests/test_daemon_chaos.py path/to/rfsa-daemon` (CI runs it on Ubuntu with `--secs 3`). Not
+the simulator: 5 `rfsa-daemon` processes in a private network namespace, with `tc netem` on its
+loopback delaying, reordering and dropping every packet between them. Poisson writes at 200/s for
+5 s to random nodes, then netem off. Release build, WSL2 (Ubuntu 24.04) on one machine; two runs.
+
+| netem | durable/s | local ack p99 | durable p50 / p95 / p99 ms | lost | converged | settle after netem off | peak RSS |
+|---|---:|---:|---:|---:|---|---:|---:|
+| delay 5ms | 185 | 9.6–10.6 ms | 6 / 12 / 14–20 | 0 | yes | 13–15 ms | 3.2 MB |
+| delay 100ms ±50ms, loss 10% | 185 | 7.9–8.7 ms | 142–148 / 271–278 / 326–343 | 0 | yes | 121–318 ms | 4.0–4.2 MB |
+| delay 200ms ±100ms, loss 15% | 184–185 | 8.2–8.4 ms | 400–402 / 649–684 / 768–869 | 0 | yes | 223–269 ms | 5.5–5.7 MB |
+
+- Every write reached every node with identical balances in every run, through the real kernel
+  path, the daemon's own retransmits and syncs, and the WAL.
+- Not comparable row for row with section 11: 5 nodes rather than 20, 200 writes/s rather than
+  1,000, and netem's jitter is normal around the mean delay, where the simulator adds exponential
+  jitter to 5 ms. No Raft runs on real processes here.
+- One machine: the daemons share its CPU, and the test client's write rate tops out near 185/s.
+
+## 13. Real daemons at 20, 50 and 100 nodes
+
+`python tests/test_daemon_chaos.py path/to/rfsa-daemon --profiles calm chaos --nodes 20 50 100`.
+Same harness as section 12 (release build, WSL2 with 32 cores, one machine), 5 s of Poisson writes
+at about 190/s, two runs; ranges cover both. CPU is all daemons together over the load window;
+bytes are loopback bytes delivered, per node; UDP drops are the namespace's RcvbufErrors.
+
+| nodes | netem | durable p50 / p95 / p99 ms | lost | converged | settle | CPU cores | ms CPU per node per s | KB/node/s | UDP rcvbuf drops |
+|---:|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 20 | 5 ms | 6 / 11 / 14 | 0 | yes | 17 ms | 0.36–0.41 | 18–21 | 78 | 0 |
+| 50 | 5 ms | 7 / 13 / 16–17 | 0 | yes | 49–51 ms | 1.39–1.46 | 28–29 | 143–144 | 0 |
+| 100 | 5 ms | 9 / 16–17 / 20 | 0 | yes | 85–92 ms | 6.15–6.39 | 62–64 | 253–257 | 0 |
+| 20 | 100 ±50 ms, 10% loss | 188–191 / 279–289 / 306–317 | 0 | yes | 301–358 ms | 0.47–0.54 | 24–27 | 237–240 | 0 |
+| 50 | 100 ±50 ms, 10% loss | 188–189 / 272–273 / 295–296 | 0 | yes | 372–400 ms | 2.40–2.54 | 48–51 | 562–564 | 0 |
+| 100 | 100 ±50 ms, 10% loss | 193–195 / 276–282 / 301–303 | 0 | yes | 372–419 ms | 15.9–16.4 | 159–164 | 1,151–1,162 | 0–46 |
+
+- **Correctness held at every size:** every write reached all 100 nodes with identical balances.
+- **Latency barely moves with n.** Chaos p99 stays near 300 ms from 20 to 100 nodes. It is set by
+  the network delay and loss, not by cluster size, at this write rate.
+- **Cost grows faster than n.** Bytes per node grow as about n^0.75 when calm and n^1.0 under chaos.
+  Total daemon CPU grows as about n^1.7 calm and n^2.1 under chaos: 16 of 32 cores at 100 nodes under
+  chaos, for only 190 writes/s. The write rate is fixed, so this is the per-peer protocol traffic
+  (frontier adverts and sync to every other node; section 10), not the workload.
+- **First buffer pressure at 100 nodes under chaos:** one run dropped 46 datagrams on full UDP
+  receive buffers. Recovered by the protocol, but it is where the default socket buffers stop
+  being enough.
+- **Limits of this setup.** All daemons share one machine and one loopback, so the 50→100 CPU jump
+  (6.6x for 2x nodes) mixes the protocol with scheduler and softirq contention on the host. The test
+  client used at most 0.7 of a core, so it was not the bottleneck. 100 nodes was the largest size
+  tried. netem's queue limit is raised to 1,000,000 packets. A first sweep with the default 1,000
+  failed sends at 20+ nodes under chaos, because one queue carried every daemon's traffic; that
+  measured the queue, not the protocol.
+
 ## Summary against the stated goals
 
 | Goal | Result |

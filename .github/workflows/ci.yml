@@ -43,6 +43,13 @@ jobs:
       - name: cargo test
         working-directory: rfsa-daemon
         run: cargo test --locked
+      # 5 real daemons with tc netem on a private loopback: calm, chaos, severe; fails on a lost
+      # write or divergence. Ubuntu 24.04 blocks unprivileged user namespaces by default.
+      - name: Real daemons under packet loss (tc netem)
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          python tests/test_daemon_chaos.py rfsa-daemon/target/debug/rfsa-daemon --secs 3
       - name: Python client against a live daemon
         run: python rfsa-client/test_client.py rfsa-daemon/target/debug/rfsa-daemon${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: Build the client package
