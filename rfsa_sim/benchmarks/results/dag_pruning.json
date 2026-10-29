@@ -1,0 +1,162 @@
+[
+ {
+  "dmax_h": null,
+  "history_ms": null,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 1600,
+  "history_ms": 137931.03448275864,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 800,
+  "history_ms": 68965.51724137932,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 400,
+  "history_ms": 34482.75862068966,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 200,
+  "history_ms": 17241.37931034483,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 100,
+  "history_ms": 8620.689655172415,
+  "walk_hit_pruned": 0,
+  "fetch_hit_pruned": 2,
+  "per_1k_events": 1.3404825737265416,
+  "unstable_at_end": 0,
+  "peak": {
+   "store": 1171,
+   "own": 63,
+   "pending": 182,
+   "ledger": 1171,
+   "known": 16798,
+   "delivered_ids": 1492,
+   "total": 19223
+  },
+  "final": 0,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 40,
+  "history_ms": 3448.2758620689656,
+  "walk_hit_pruned": 21734,
+  "fetch_hit_pruned": 0,
+  "per_1k_events": 14567.024128686327,
+  "unstable_at_end": 1492,
+  "peak": {
+   "store": 599,
+   "own": 96,
+   "pending": 182,
+   "ledger": 1492,
+   "known": 28251,
+   "delivered_ids": 1492,
+   "total": 30256
+  },
+  "final": 30256,
+  "ok": true,
+  "lost": 0
+ },
+ {
+  "dmax_h": 10,
+  "history_ms": 970.8737864077669,
+  "walk_hit_pruned": 28409,
+  "fetch_hit_pruned": 1985,
+  "per_1k_events": 20371.313672922253,
+  "unstable_at_end": 1492,
+  "peak": {
+   "store": 1331,
+   "own": 96,
+   "pending": 1319,
+   "ledger": 1492,
+   "known": 22605,
+   "delivered_ids": 1492,
+   "total": 25236
+  },
+  "final": 24196,
+  "ok": false,
+  "lost": 59
+ }
+]

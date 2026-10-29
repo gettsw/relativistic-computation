@@ -1,0 +1,34 @@
+{
+ "raft": {
+  "system": "raft",
+  "ops_during": 3034,
+  "durable_during": 0,
+  "local_ack_during": 0,
+  "recover_ms": 1004.8051635768443,
+  "full_convergence_ms": null,
+  "msgs_per_100ms_base": 3639,
+  "msgs_per_100ms_peak_after_heal": 10982,
+  "lost": 0,
+  "consistent": true,
+  "elections": 2,
+  "reversals": null,
+  "conditional_ops": null,
+  "matches_oracle": null
+ },
+ "rfsa": {
+  "system": "rfsa",
+  "ops_during": 3034,
+  "durable_during": 0,
+  "local_ack_during": 3034,
+  "recover_ms": 455.1040306259383,
+  "full_convergence_ms": 507.45794626503266,
+  "msgs_per_100ms_base": 2052,
+  "msgs_per_100ms_peak_after_heal": 30014,
+  "lost": 0,
+  "consistent": true,
+  "elections": null,
+  "reversals": 30,
+  "conditional_ops": 3506,
+  "matches_oracle": true
+ }
+}

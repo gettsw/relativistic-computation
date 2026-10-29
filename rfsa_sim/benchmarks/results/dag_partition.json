@@ -1,0 +1,29 @@
+{
+ "vc": {
+  "heal_to_quorum_ms": 455.1040306259383,
+  "heal_to_all_ms": 507.45794626503266,
+  "msgs_per_100ms_base": 2052.0,
+  "msgs_per_100ms_peak_after_heal": 30014,
+  "total_kb": 411271.578125,
+  "ok": true,
+  "lost": 0
+ },
+ "vc+sync": {
+  "heal_to_quorum_ms": 175.49713596324546,
+  "heal_to_all_ms": 204.94799039124337,
+  "msgs_per_100ms_base": 2052.0,
+  "msgs_per_100ms_peak_after_heal": 2261,
+  "total_kb": 123202.421875,
+  "ok": true,
+  "lost": 0
+ },
+ "dag": {
+  "heal_to_quorum_ms": 188.11764407136616,
+  "heal_to_all_ms": 206.22832748750625,
+  "msgs_per_100ms_base": 1292.0,
+  "msgs_per_100ms_peak_after_heal": 1501,
+  "total_kb": 28473.015625,
+  "ok": true,
+  "lost": 0
+ }
+}

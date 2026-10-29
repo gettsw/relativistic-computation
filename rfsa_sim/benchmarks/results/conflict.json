@@ -1,0 +1,58 @@
+[
+ {
+  "keys": 1,
+  "concurrent_frac": 0.07945,
+  "order_sensitive_frac_of_concurrent": 0.7457520453115167,
+  "commute_natively_frac": 0.25424795468848327,
+  "reversals": 133,
+  "conditional_ops": 1449,
+  "reversal_rate": 0.09178743961352658,
+  "us_per_op_total": 673.7816141999316,
+  "us_per_op_receive": 535.6626258555798,
+  "us_per_op_compact": 42.171634272694064,
+  "us_per_op_emit": 54.13533146257655,
+  "converged": true
+ },
+ {
+  "keys": 4,
+  "concurrent_frac": 0.07945,
+  "order_sensitive_frac_of_concurrent": 0.1919446192573946,
+  "commute_natively_frac": 0.8080553807426054,
+  "reversals": 156,
+  "conditional_ops": 1449,
+  "reversal_rate": 0.10766045548654245,
+  "us_per_op_total": 667.9452109840347,
+  "us_per_op_receive": 526.9943739875714,
+  "us_per_op_compact": 42.724246499162945,
+  "us_per_op_emit": 54.36885460877632,
+  "converged": true
+ },
+ {
+  "keys": 16,
+  "concurrent_frac": 0.07945,
+  "order_sensitive_frac_of_concurrent": 0.045940843297671494,
+  "commute_natively_frac": 0.9540591567023285,
+  "reversals": 162,
+  "conditional_ops": 1449,
+  "reversal_rate": 0.11180124223602485,
+  "us_per_op_total": 689.8742464848773,
+  "us_per_op_receive": 542.0152378569207,
+  "us_per_op_compact": 45.69939713944539,
+  "us_per_op_emit": 56.7283657805109,
+  "converged": true
+ },
+ {
+  "keys": 256,
+  "concurrent_frac": 0.07945,
+  "order_sensitive_frac_of_concurrent": 0.0031466331025802393,
+  "commute_natively_frac": 0.9968533668974198,
+  "reversals": 0,
+  "conditional_ops": 1449,
+  "reversal_rate": 0.0,
+  "us_per_op_total": 735.4410917611858,
+  "us_per_op_receive": 569.9498323833305,
+  "us_per_op_compact": 55.638646999984886,
+  "us_per_op_emit": 58.272605428858284,
+  "converged": true
+ }
+]

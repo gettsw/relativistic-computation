@@ -1,0 +1,92 @@
+{
+ "measured": [
+  {
+   "n": 10,
+   "heartbeats": true,
+   "events": 1104,
+   "parents_mean": 4.415760869565218,
+   "parents_p99": 9.0,
+   "parents_max": 10,
+   "vc_bytes": 80,
+   "dag_bytes": 70.65217391304348,
+   "ok": true
+  },
+  {
+   "n": 20,
+   "heartbeats": true,
+   "events": 2197,
+   "parents_mean": 5.819754210286755,
+   "parents_p99": 16.0,
+   "parents_max": 19,
+   "vc_bytes": 160,
+   "dag_bytes": 93.11606736458808,
+   "ok": true
+  },
+  {
+   "n": 40,
+   "heartbeats": true,
+   "events": 4389,
+   "parents_mean": 9.786967418546366,
+   "parents_p99": 30.0,
+   "parents_max": 35,
+   "vc_bytes": 320,
+   "dag_bytes": 156.59147869674186,
+   "ok": true
+  },
+  {
+   "n": 80,
+   "heartbeats": true,
+   "events": 8790,
+   "parents_mean": 17.05608646188851,
+   "parents_p99": 66.0,
+   "parents_max": 75,
+   "vc_bytes": 640,
+   "dag_bytes": 272.89738339021613,
+   "ok": true
+  },
+  {
+   "n": 10,
+   "heartbeats": false,
+   "events": 204,
+   "parents_mean": 2.7401960784313726,
+   "parents_p99": 7.0,
+   "parents_max": 8,
+   "vc_bytes": 80,
+   "dag_bytes": 43.84313725490196,
+   "ok": true
+  },
+  {
+   "n": 20,
+   "heartbeats": false,
+   "events": 397,
+   "parents_mean": 4.1360201511335015,
+   "parents_p99": 9.0,
+   "parents_max": 11,
+   "vc_bytes": 160,
+   "dag_bytes": 66.17632241813602,
+   "ok": true
+  },
+  {
+   "n": 40,
+   "heartbeats": false,
+   "events": 789,
+   "parents_mean": 7.136882129277566,
+   "parents_p99": 18.120000000000005,
+   "parents_max": 23,
+   "vc_bytes": 320,
+   "dag_bytes": 114.19011406844106,
+   "ok": true
+  },
+  {
+   "n": 80,
+   "heartbeats": false,
+   "events": 1590,
+   "parents_mean": 13.49119496855346,
+   "parents_p99": 35.1099999999999,
+   "parents_max": 40,
+   "vc_bytes": 640,
+   "dag_bytes": 215.85911949685536,
+   "ok": true
+  }
+ ]
+}
