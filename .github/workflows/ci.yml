@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Python reference contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # the reference still reproduces contract_golden.json (stdlib only, no installs)
+      - run: python -m rfsa_sim.contract
+
+  daemon:
+    name: Daemon + client (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # golden contract, 3-process cluster, crash recovery (benchmarks stay #[ignore]d)
+      - name: cargo test
+        working-directory: rfsa-daemon
+        run: cargo test --locked
+      - name: Python client against a live daemon
+        run: python rfsa-client/test_client.py rfsa-daemon/target/debug/rfsa-daemon${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Build the client package
+        run: |
+          python -m pip install --quiet build
+          python -m build rfsa-client --outdir "$RUNNER_TEMP/dist"
