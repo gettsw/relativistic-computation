@@ -19,6 +19,10 @@ jobs:
           python-version: "3.12"
       # the reference still reproduces contract_golden.json (stdlib only, no installs)
       - run: python -m rfsa_sim.contract
+      # seeded simulation, so deterministic: v0.2 loses nothing, stays consistent, and keeps a
+      # lower p99 than Raft under 10% and 15% loss
+      - run: python -m pip install --quiet numpy
+      - run: python -m rfsa_sim.benchmarks.jitter_test --nodes 5 --scenarios chaos severe --systems raft dag --duration 2000 --gate
 
   daemon:
     name: Daemon + client (${{ matrix.os }})

@@ -435,6 +435,64 @@ Growth exponents vs n (per node):
 - **Simulator CPU:** the DAG ran 9–16x faster in this simulator, mostly because the vector-clock
   path does numpy work per message. That says little about production costs.
 
+## 11. v0.2 replica against Raft under chaos (20 nodes, 1000 ops/s)
+
+`python -m rfsa_sim.benchmarks.jitter_test --nodes 20 --scenarios calm chaos severe --systems raft dag --markdown`
+(raw: `results/jitter_v02.json`). `dag` is `core/node.py`, the replica the daemon runs; Raft and
+the networks are as in `jitter_test.py`'s docstring. 5 s of Poisson load, then 3 s of calm network.
+Chaos: 100 ms mean jitter, 10% loss. Severe: 200 ms mean jitter, 15% loss. Each delay is capped at
+500 ms, and the exponential jitter reorders messages.
+
+| scenario | system | durable ops/s | p50 / p99 ms | lost | converged |
+|---|---|---:|---:|---:|---|
+| calm | Raft | 995 | 23 / 43 | 0 | yes |
+| calm | v0.2 | 999 | 10 / 15 | 0 | yes |
+| chaos | Raft | 940 | 189 / 1,577 | 0 | yes |
+| chaos | v0.2 | 925 | 395 / 538 | 0 | yes |
+| severe | Raft | 885 | 395 / 2,248 | 1 | yes |
+| severe | v0.2 | 850 | 756 / 1,131 | 0 | yes |
+
+- **Tail:** v0.2's p99 is 2.9x lower under chaos and 2.0x lower under severe, but its **p50 is
+  about 2x higher** in both. Under severe its p99 is 1.1 s, so a 700 ms cap does not hold.
+- **Not from leader elections:** Raft held one election (at startup) in every run. Its tail comes
+  from one leader retransmitting lost AppendEntries on a 50 ms heartbeat. This Raft has no PreVote
+  or CheckQuorum and does not batch, so it is a weak baseline, not a production one.
+- **Different guarantees:** durable means on a majority. Raft's durable ops are committed in a
+  fixed order; v0.2's can still be reordered by events not yet delivered (section 2).
+- **Memory:** after the calm 3 s every v0.2 node had folded everything (0 entries held). During
+  load the peak was 0.3 MB/node calm and 2.2–2.3 MB/node under chaos/severe. The peak is set by how
+  long stability takes under loss, as in section 3, not by a fixed bound. The n·(dmax+1) bound
+  belongs to the old poset and does not apply to v0.2. Raft's log (5,010 entries) is never
+  truncated, because there are no snapshots.
+- 100 nodes was not run: section 10 puts 160 nodes at about 15 CPU-minutes for this much
+  simulated time.
+
+### OCC baseline
+
+`--systems occ`: optimistic concurrency over the same Raft log (see `jitter_test.py`'s docstring).
+Each op carries the account version it read from its local replica and aborts at apply time if
+that version is stale; the client re-reads and retries, up to 20 aborts. 20 nodes, 1000 ops/s, same
+networks; `--gate` passed for every run. Raw: `results/jitter_occ_hot.json`, `results/jitter_occ_1000keys.json`.
+
+| keys | scenario | Raft ops/s, p50 / p95 / p99 ms | OCC ops/s, p50 / p95 / p99 ms | v0.2 ops/s, p50 / p95 / p99 ms |
+|---:|---|---|---|---|
+| 2 | calm | 995, 23 / 35 / 43 | 30, 671 / 2,837 / 3,287 | 999, 10 / 14 / 15 |
+| 2 | chaos | 940, 189 / 1,148 / 1,577 | 5, 1,475 / 4,802 / 5,427 | 925, 395 / 500 / 538 |
+| 2 | severe | 885, 395 / 1,456 / 2,248 | 3, 2,455 / 6,289 / 6,983 | 850, 756 / 996 / 1,131 |
+| 1000 | calm | 1008, 23 / 36 / 43 | 1009, 23 / 40 / 61 | 1010, 10 / 14 / 15 |
+| 1000 | chaos | 958, 190 / 1,144 / 1,405 | 931, 223 / 1,518 / 2,468 | 939, 395 / 495 / 532 |
+| 1000 | severe | 908, 410 / 1,457 / 2,346 | 535, 1,048 / 3,469 / 4,531 | 871, 737 / 941 / 1,023 |
+
+- **With 2 hot accounts OCC collapses** (5,000 ops, 4,763–4,974 never durable). Each account
+  changes every ~2 ms and a follower's copy lags by at least a 50 ms heartbeat, so almost every
+  read is stale. This shows the workload, not OCC in general: at 1,000 accounts it matches Raft
+  when calm.
+- **With low contention OCC is still behind Raft under loss**: each abort costs another full
+  commit round trip, so the tail grows (p99 2.5 s chaos, 4.5 s severe) and severe drops to 535 ops/s.
+- **v0.2 has the lowest p95 and p99 under loss in every row, but its p50 is about 2x Raft's.** It never aborts:
+  conflicting ops are all kept and resolved by the deterministic replay, which is a weaker guarantee
+  than OCC's serializable validation (a client's tentative outcome can still change, section 2).
+
 ## Summary against the stated goals
 
 | Goal | Result |
@@ -449,3 +507,4 @@ Growth exponents vs n (per node):
 | Sync deduplication speeds up the heal | Not met: a Bloom filter cuts steady-state sync bytes 60-78%, but doubles heal time (175 to 380 ms) via false-positive re-sync rounds; heal-time waste was only about 2%. |
 | A safe pruning window with margin | Boundary found: compaction completes if and only if the window is at least the largest stability lag (about 4 s here, exact to one height); p99 is not enough. Age pruning never saved memory; prune only stable events. |
 | DAG traffic advantage grows with density | Not met: about 5.8x over VC+sync from 80 to 160 nodes (5.0x at 40), flat; DAG bytes still about n^1.9 because frontier adverts go all-to-all. |
+| v0.2 p99 under 10-15% loss below 700 ms, ahead of Raft | Partly met: 538 ms at 10% loss (Raft 1,577); 1,131 ms at 15% loss (Raft 2,248). p50 is about 2x Raft's. Converged with nothing lost in every run. |
