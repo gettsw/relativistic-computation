@@ -1,6 +1,8 @@
 //! Three real daemon processes over loopback UDP: concurrent writes, a partition, sub-second
 //! healing, and state that survives both a graceful shutdown and a hard kill.
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::sleep;
@@ -122,10 +124,29 @@ fn checkpoint_survives_a_crash() {
     sleep(Duration::from_millis(400)); // a few checkpoint periods
     d.child.kill().unwrap(); // no shutdown command, no flush
     d.child.wait().unwrap();
+    #[cfg(unix)]
+    let state = dirs[0].join("state.json");
+    #[cfg(unix)]
+    {
+        // state holds balances: owner-only, and still so after an old world-readable state.json
+        // and a world-readable tmp left by a crash
+        assert_eq!(mode(&state), 0o600);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp = state.with_extension("json.tmp");
+        std::fs::write(&tmp, "{}").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
     assert_eq!(r.state()["balances"], json!({"a": 107, "b": 100}));
     r.shutdown();
+    #[cfg(unix)]
+    assert_eq!(mode(&state), 0o600);
     let _ = std::fs::remove_dir_all(&dirs[0]);
+}
+
+#[cfg(unix)]
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
 /// `n` free loopback UDP addresses as a --peers list, and an empty data dir per node.

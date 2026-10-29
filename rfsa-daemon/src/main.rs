@@ -248,9 +248,21 @@ fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<
     })
 }
 
-/// Write-then-rename, so a crash mid-flush leaves the previous state intact.
+/// Write-then-rename, so a crash mid-flush leaves the previous state intact. On Unix the file is
+/// owner-only (0600) like the socket: it holds balances. The rename carries the mode over, so an
+/// older world-readable state.json is replaced by a private one on the next save.
 fn save(node: &Node, path: &Path) -> io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(node).map_err(io::Error::other)?)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // after create, not via OpenOptions::mode: that only applies when the file is new, and a
+        // crash can leave an old tmp behind
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(&serde_json::to_vec(node).map_err(io::Error::other)?)?;
+    drop(f);
     std::fs::rename(tmp, path)
 }
