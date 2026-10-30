@@ -144,6 +144,49 @@ fn offline_node_is_evicted_and_rejoins() {
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == json!({"a": 5100, "b": 2})));
 }
 
+/// A fourth node joins a running 3-node cluster with --join: refused writes until admitted, then
+/// node 3 everywhere, starting from a snapshot too big for a datagram (so it comes over TCP), and
+/// still node 3 after a restart from its own state.json.
+#[test]
+fn new_node_joins_a_running_cluster() {
+    let (peers, dirs) = setup("join", 4);
+    let addrs: Vec<&str> = peers.split(',').collect();
+    let founders = addrs[..3].join(",");
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &founders, &dirs[i], &[])).collect();
+    for k in 0..3000 {
+        ds[k % 3].write("deposit", "a", 1); // ~100 KB of delivered ids for the snapshot to carry
+    }
+    let joiner = ["--listen", addrs[3], "--join", addrs[0]];
+    ds.push(Daemon::spawn_args(&joiner, &dirs[3]));
+    let r = ds[3].cmd(json!({"cmd": "write", "payload": {"op": "deposit", "acct": "b", "amt": 5}}));
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("joining")), "{r}");
+
+    let until = |ds: &mut [Daemon], ok: &dyn Fn(&[Value]) -> bool| {
+        let t0 = Instant::now();
+        loop {
+            let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+            if ok(&s) {
+                return;
+            }
+            let brief: Vec<_> = s.iter().map(|x| [&x["id"], &x["epoch"], &x["delivered"], &x["checkpoint"]]).collect();
+            assert!(t0.elapsed() < Duration::from_secs(10), "stuck: {:#}", json!(brief));
+            sleep(Duration::from_millis(5));
+        }
+    };
+    let all4 = json!(addrs);
+    until(&mut ds, &|s| s.iter().all(|x| x["epoch"] == 1 && x["peers"] == all4) && s[3]["id"] == 3);
+    ds[3].write("deposit", "b", 5); // admitted: its writes count
+    ds[1].write("deposit", "b", 1);
+    let done = json!({"a": 3100, "b": 106});
+    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done && x["balances"] == done));
+
+    ds[3].shutdown();
+    ds[3] = Daemon::spawn_args(&joiner, &dirs[3]); // --join is ignored once state.json exists
+    ds[3].write("withdraw", "a", 100);
+    let done = json!({"a": 3000, "b": 106});
+    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done) && s[3]["id"] == 3);
+}
+
 #[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777

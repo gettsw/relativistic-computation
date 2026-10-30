@@ -19,6 +19,16 @@
   rejoin    a member that hears from an evicted node sends it a snapshot of its state. The node
             installs it and votes itself back in; members second that vote, and until the decision
             the server and the seconders keep holding events for it
+  join      a new node knows only a seed's address and has no id. It sends "hello" (its address)
+            until it holds a snapshot. Members pass the hello to the sponsor, the lowest-id member,
+            which votes to add the address ({"op": "evict", ..., "add": [addr]}, out unchanged);
+            members second it. On the decision every node appends the address to its peer list,
+            so the newcomer gets the same id everywhere, and any member then serves it a snapshot.
+            A decision needs a majority of the current members (not of every id ever assigned):
+            two decisions in one epoch would each need a majority of the same set, so they share a
+            voter, and nobody votes twice in an epoch
+  addresses peers[j] is node j's address, a string. In the simulator node k's address is str(k),
+            so spares must be admitted in index order for ids to match cluster indices
 """
 from __future__ import annotations
 
@@ -51,12 +61,14 @@ class CausalEvent:
 class Cluster:
     """What the nodes share: event loop, transport, timing, delivery hook, counters."""
 
-    def __init__(self, n, sim, net, accounts, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None):
+    def __init__(self, n, sim, net, accounts, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0):
+        """spares: extra nodes, outside the cluster at first, that ask node 0 to let them join."""
         self.sim, self.net, self.fetch_after, self.rtx, self.t_evict = sim, net, fetch_after, rtx, t_evict
         self.hook = hook or (lambda i, ev: None)  # hook(node index, event) on every delivery
         self.stats = defaultdict(int)
         self.stats.update(parents=[], attempts=[], fold_lag_h=[])
         self.nodes = [Node(i, n, self, accounts) for i in range(n)]
+        self.nodes += [Node(None, 0, self, accounts, addr=str(k), join="0") for k in range(n, n + spares)]
 
     def start(self, hb, offsets):
         """offsets[i] = (first advert, first compaction) delay; then every hb / 50 ms."""
@@ -70,8 +82,11 @@ class Cluster:
 
 
 class Node:
-    def __init__(self, i, n, cl, accounts):
+    def __init__(self, i, n, cl, accounts, addr=None, join=None):
+        """i=None with join=a seed's address: a new node asking to join."""
         self.i, self.n, self.cl = i, n, cl
+        self.addr, self.joining = addr if addr is not None else str(i), join
+        self.peers = [str(j) for j in range(n)]  # peers[j]: node j's address
         self.store = {}                    # id -> event, every delivered event until stable
         self.delivered = set()             # ids ever delivered (recognises duplicates)
         self.pending = {}                  # id -> event waiting for parents
@@ -92,8 +107,11 @@ class Node:
 
     # --- sending
     def send(self, j, kind, msg, size):
-        cl = self.cl
-        cl.net.send(lambda m, j=j: cl.nodes[j].on_msg(self.i, kind, m), msg, self.i, j, size, kind)
+        self.send_to(self.peers[j], kind, msg, size)
+
+    def send_to(self, addr, kind, msg, size):
+        cl, dst = self.cl, int(addr)
+        cl.net.send(lambda m: cl.nodes[dst].on_msg(self.i, kind, m), msg, int(self.addr), dst, size, kind)
 
     def emit(self, payload):
         self.seq += 1
@@ -106,6 +124,9 @@ class Node:
                 self.send(j, "event", ev, ev.size())
 
     def advertise(self):
+        if self.i is None:  # still joining: ask again until a snapshot arrives
+            self.send_to(self.joining, "hello", self.addr, len(self.addr) + 8)
+            return
         tips = list(self.tips)
         for j in range(self.n):
             if j != self.i:
@@ -113,54 +134,91 @@ class Node:
         self.check_members()
 
     # --- membership
+    def members(self):
+        return [j for j in range(self.n) if j not in self.out]
+
     def check_members(self):
         """Vote out peers silent for longer than t_evict, if enough members remain to decide it."""
         if self.cl.t_evict is None or self.my_vote is not None or self.i in self.out:
             return
         t = self.cl.sim.t
         out = self.out | {j for j in range(self.n) if j != self.i and t - self.heard[j] > self.cl.t_evict}
-        if out != self.out and self.n - len(out) >= quorum(self.n):
+        mem = self.members()
+        if out != self.out and len([j for j in mem if j not in out]) >= quorum(len(mem)):
             self.vote(out)
 
-    def vote(self, out):
-        self.my_vote = set(out)
-        self.emit({"op": "evict", "epoch": self.epoch, "out": [[j, self.top[j]] for j in sorted(out)]})
+    def vote(self, out, add=()):
+        self.my_vote = (frozenset(out), tuple(add))
+        payload = {"op": "evict", "epoch": self.epoch, "out": [[j, self.top[j]] for j in sorted(out)]}
+        if add:
+            payload["add"] = list(add)
+        self.emit(payload)
 
     def tally(self):
-        """Apply each decided membership change in epoch order; second a peer asking back in."""
+        """Apply each decided membership change in epoch order; second a peer asking back in, or
+        the sponsor's vote to add a node."""
         while True:
             vs = self.votes.get(self.epoch, {})
-            outs = {v: {j for j, _ in ev.payload["out"]} for v, ev in vs.items()}
-            won = next((o for o in outs.values() if self.n - len(o) >= quorum(self.n)
-                        and all(outs.get(j) == o for j in range(self.n) if j not in o)), None)
+            keys = {v: (frozenset(j for j, _ in ev.payload["out"]), tuple(ev.payload.get("add", ())))
+                    for v, ev in vs.items()}
+            mem = self.members()
+            won = next((k for k in keys.values() if len([j for j in mem if j not in k[0]]) >= quorum(len(mem))
+                        and all(keys.get(j) == k for j in mem if j not in k[0])), None)
             if won is not None:
                 self.decide(won, vs)
                 continue
-            back = next((v for v in sorted(vs) if v in self.out and outs[v] == self.out - {v}), None)
+            back = next((v for v in sorted(keys) if v in self.out and keys[v] == (frozenset(self.out - {v}), ())
+                         or v in mem and keys[v][1] and keys[v][0] == self.out), None)
             if back is not None and self.my_vote is None and self.i not in self.out:
-                self.vote(outs[back])
+                self.vote(*keys[back])
                 continue
             return
 
-    def decide(self, out, vs):
+    def decide(self, key, vs):
+        out, add = key
+        stay = [v for v in self.members() if v not in out]
         for j in sorted(out - self.out):  # only what every voter had seen from j still counts
-            cut = min(dict(vs[v].payload["out"])[j] for v in range(self.n) if v not in out)
+            cut = min(dict(vs[v].payload["out"])[j] for v in stay)
             self.void.setdefault(j, []).append([cut, None, self.epoch])
             for eid, ent in list(self.ledger.live.items()):
                 if ent[1] == j and self.store[eid].seq > cut:
                     self.ledger.void(eid)
+        for a in add:  # the same order everywhere, so the same id everywhere
+            if a not in self.peers:
+                self.peers.append(a)
+                self.n += 1
+                self.known.append(set())
+                self.top.append(0)
+                self.heard.append(self.cl.sim.t)
         self.votes.pop(self.epoch, None)
         self.out, self.epoch, self.my_vote, self.pinned = set(out), self.epoch + 1, None, set()
+
+    def on_hello(self, addr):
+        """A node asking to join (or a new member still waiting for its snapshot)."""
+        if self.i is None or self.i in self.out:
+            return
+        if addr in self.peers:  # admitted: send it the state to start from
+            j = self.peers.index(addr)
+            if j not in self.out and self.cl.sim.t - self.served.get(j, -1e9) >= self.cl.rtx:
+                self.serve(j, pin=False)
+            return
+        sponsor = min(self.members())
+        if sponsor != self.i:
+            self.send(sponsor, "hello", addr, len(addr) + 8)
+        elif self.my_vote is None:  # busy with another change this epoch: the newcomer asks again
+            self.vote(self.out, [addr])
 
     def is_void(self, ev):
         return any(lo < ev.seq and (hi is None or ev.seq < hi) for lo, hi, _ in self.void.get(ev.author, []))
 
-    def serve(self, j):
-        """Send an evicted peer this node's state to rejoin from; hold its events until it is back."""
+    def serve(self, j, pin=True):
+        """Send a peer this node's state to start from. An evicted peer's events are held until it
+        is back (pin); a new member's are held anyway, since stability waits for every member."""
         self.served[j] = self.cl.sim.t
-        self.pinned.add(j)
+        if pin:
+            self.pinned.add(j)
         self.cl.stats["snapshots"] += 1
-        snap = dict(epoch=self.epoch, out=sorted(self.out),
+        snap = dict(epoch=self.epoch, out=sorted(self.out), peers=list(self.peers),
                     void={a: [list(g) for g in gs] for a, gs in self.void.items()},
                     base=dict(self.ledger.base), store=list(self.store.values()), delivered=sorted(self.delivered),
                     tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
@@ -168,10 +226,21 @@ class Node:
         self.send(j, "snapshot", snap, size)
 
     def on_snapshot(self, snap):
-        """Evicted: replace local state with a member's, then vote this node back in."""
+        """Joining: start from a member's state. Evicted: replace local state with a member's, then
+        vote this node back in."""
+        if self.i is None:
+            if self.addr in snap["peers"]:
+                self.i = snap["peers"].index(self.addr)
+                self.install(snap)
+            return
         if self.i not in snap["out"] or snap["epoch"] < self.epoch or (self.i in self.out and self.my_vote is not None):
             return
+        self.install(snap)
+        self.vote(self.out - {self.i})
+
+    def install(self, snap):
         self.cl.stats["installs"] += 1
+        self.peers, self.n = list(snap["peers"]), len(snap["peers"])
         self.epoch, self.out = snap["epoch"], set(snap["out"])
         self.void = {a: [list(g) for g in gs] for a, gs in snap["void"].items()}
         self.ledger.base, self.ledger.live, self.store, self.votes = dict(snap["base"]), {}, {}, {}
@@ -187,10 +256,19 @@ class Node:
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
         self.known = [set() for _ in range(self.n)]
         self.my_vote, self.pinned, self.heard = None, set(), [self.cl.sim.t] * self.n
-        self.vote(self.out - {self.i})
 
     # --- receiving
     def on_msg(self, src, kind, m):
+        """src: the sender's id as it knows it, None if it has none yet. One this node hasn't
+        admitted yet (an id past self.n) is treated like a stranger: only hello is accepted."""
+        if self.i is None:  # joining: wait for the snapshot
+            if kind == "snapshot":
+                self.on_snapshot(m)
+            return
+        if src is None or src >= self.n:
+            if kind == "hello":
+                self.on_hello(m)
+            return
         self.heard[src] = self.cl.sim.t
         if (src in self.out and src not in self.votes.get(self.epoch, {})
                 and self.cl.sim.t - self.served.get(src, -1e9) >= self.cl.rtx):
@@ -208,6 +286,8 @@ class Node:
                 self.on_event(ev, src, kind)
         elif kind == "snapshot":
             self.on_snapshot(m)
+        elif kind == "hello":
+            self.on_hello(m)
 
     def on_event(self, ev, src, kind):
         if ev.id in self.delivered or ev.id in self.pending:
@@ -288,6 +368,8 @@ class Node:
         work = [ev]
         while work:
             ev = work.pop()
+            if ev.author >= self.n:  # a newcomer's: the votes admitting it are ancestors, delivered
+                self.tally()         # in this batch but not yet tallied
             self.delivered.add(ev.id)
             self.store[ev.id] = ev
             for p in ev.parents:
@@ -313,7 +395,9 @@ class Node:
     # --- housekeeping
     def compact(self):
         """Fold the longest stable canonical prefix; folded events leave the store."""
-        out = (self.out if self.my_vote is None else self.out & self.my_vote) - self.pinned
+        if self.i is None:
+            return
+        out = (self.out if self.my_vote is None else self.out & self.my_vote[0]) - self.pinned
         pending = [dict(v.payload["out"]) for v in self.votes.get(self.epoch, {}).values()]
         for ent in sorted(self.ledger.live.values()):
             eid = ent[2]

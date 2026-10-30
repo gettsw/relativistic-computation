@@ -3,16 +3,21 @@
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
 //!               --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10] [--socket PATH]
 //!               [--checkpoint 30000] [--evict MS]
+//!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --accounts a=100,b=100 ...
 //!
-//! --peers lists every node, this one included; a node's id is its position in the list.
+//! --peers lists the founding nodes, this one included; a node's id is its position in the list.
+//! --join: a new node asks a running member to be admitted (a vote, see core/node.py), gets the
+//! next id and starts from a snapshot, refusing writes until then. Every node's peer list then
+//! grows, and is kept in state.json: restart a joined node with the same --listen and --data.
 //! --evict: vote out peers silent that long, so the rest keep finalizing (off by default; see
 //! core/node.py). An evicted node's writes from then on are dropped; it rejoins from a snapshot,
-//! refusing writes until readmitted. With --evict a node also listens for TCP on its peer address:
-//! a snapshot too big for one datagram arrives that way (see net.rs).
+//! refusing writes until readmitted. With --evict or --join a node also listens for TCP on its peer
+//! address: a snapshot too big for one datagram arrives that way (see net.rs).
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
 //! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
 //!   {"cmd":"write","payload":{"op":"deposit","acct":"a","amt":5}}  -> {"id": ...}
-//!   {"cmd":"state"}                -> {"balances", "checkpoint", "tips", "delivered"}
+//!   {"cmd":"state"}                -> {"balances", "checkpoint", "tips", "delivered", "epoch", "out",
+//!                                        "id" (null while joining), "peers"}
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
@@ -41,12 +46,15 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
-const USAGE: &str = "usage: rfsa-daemon --id N --peers ADDR,ADDR,... --data DIR --accounts NAME=AMT,... \
-                     [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] [--checkpoint MS] [--evict MS]";
+const USAGE: &str = "usage: rfsa-daemon (--id N --peers ADDR,ADDR,... | --listen ADDR --join ADDR) --data DIR \
+                     --accounts NAME=AMT,... [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] \
+                     [--checkpoint MS] [--evict MS]";
 
 struct Config {
     id: usize,
-    peers: Vec<SocketAddr>,
+    peers: Vec<SocketAddr>, // empty when joining
+    listen: SocketAddr,
+    join: Option<SocketAddr>,
     data: PathBuf,
     socket: String,
     accounts: Balances,
@@ -67,14 +75,21 @@ fn parse_args() -> Result<Config, String> {
     }
     let get = |k: &str| m.get(k).ok_or(format!("missing --{k}"));
     let ms = |k: &str, d: f64| m.get(k).map_or(Ok(d), |v| v.parse().map_err(|_| format!("bad --{k}")));
-    let peers = get("peers")?
-        .split(',')
-        .map(|p| p.parse().map_err(|_| format!("bad peer address {p}")))
-        .collect::<Result<Vec<SocketAddr>, _>>()?;
-    let id: usize = get("id")?.parse().map_err(|_| "bad --id")?;
-    if id >= peers.len() {
-        return Err("--id is not a position in --peers".into());
-    }
+    let addr = |k: &str| get(k)?.parse::<SocketAddr>().map_err(|_| format!("bad --{k}"));
+    let (id, peers, listen, join) = if m.contains_key("join") {
+        if m.contains_key("peers") || m.contains_key("id") {
+            return Err("--join takes --listen instead of --id and --peers".into());
+        }
+        (0, vec![], addr("listen")?, Some(addr("join")?))
+    } else {
+        let peers = get("peers")?
+            .split(',')
+            .map(|p| p.parse().map_err(|_| format!("bad peer address {p}")))
+            .collect::<Result<Vec<SocketAddr>, _>>()?;
+        let id: usize = get("id")?.parse().map_err(|_| "bad --id")?;
+        let listen = *peers.get(id).ok_or("--id is not a position in --peers")?;
+        (id, peers, listen, None)
+    };
     let accounts = get("accounts")?
         .split(',')
         .map(|kv| {
@@ -85,7 +100,7 @@ fn parse_args() -> Result<Config, String> {
     let data: PathBuf = get("data")?.into();
     let socket = match m.get("socket") {
         Some(s) => s.clone(),
-        None if cfg!(windows) => format!(r"\\.\pipe\rfsa-{}", peers[id].port()),
+        None if cfg!(windows) => format!(r"\\.\pipe\rfsa-{}", listen.port()),
         None => data.join("rfsa.sock").to_string_lossy().into_owned(),
     };
     let checkpoint = ms("checkpoint", 30_000.0)?;
@@ -95,6 +110,8 @@ fn parse_args() -> Result<Config, String> {
     Ok(Config {
         id,
         peers,
+        listen,
+        join,
         data,
         socket,
         accounts,
@@ -134,24 +151,35 @@ async fn main() {
 }
 
 async fn run(cfg: Config) -> io::Result<()> {
-    let n = cfg.peers.len();
     std::fs::create_dir_all(&cfg.data)?;
     let state = cfg.data.join("state.json");
+    let peers: Vec<String> = cfg.peers.iter().map(SocketAddr::to_string).collect();
     let mut node = match std::fs::read(&state) {
         Ok(b) => serde_json::from_slice::<Node>(&b).map_err(io::Error::other)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Node::new(cfg.id, n, cfg.accounts.clone()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match cfg.join {
+            Some(seed) => Node::joiner(cfg.listen.to_string(), seed.to_string(), cfg.accounts.clone()),
+            None => Node::new(cfg.id, peers.clone(), cfg.accounts.clone()),
+        },
         Err(e) => return Err(e),
     };
-    if (node.i, node.n) != (cfg.id, n) {
-        return Err(io::Error::other(format!("{} belongs to node {} of {}", state.display(), node.i, node.n)));
+    if node.peers.is_empty() && node.joining.is_none() {
+        // saved before nodes could join: membership was --peers
+        if node.n != peers.len() {
+            return Err(io::Error::other(format!("{} belongs to a cluster of {}", state.display(), node.n)));
+        }
+        node.addr = peers[node.i].clone();
+        node.peers = peers;
+    }
+    if node.addr != cfg.listen.to_string() {
+        return Err(io::Error::other(format!("{} belongs to the node at {}", state.display(), node.addr)));
     }
 
-    let sock = Rc::new(UdpSocket::bind(cfg.peers[cfg.id]).await?);
+    let sock = Rc::new(UdpSocket::bind(cfg.listen).await?);
     let blocked = Rc::new(RefCell::new(HashSet::new()));
-    let net = UdpNet { me: cfg.id, sock: sock.clone(), peers: cfg.peers.clone(), blocked: blocked.clone() };
-    let (stream_tx, mut streams) = mpsc::channel::<(usize, Vec<u8>)>(4);
-    if cfg.evict.is_some() {
-        net::listen_streams(cfg.peers.clone(), cfg.id, stream_tx).await?;
+    let net = UdpNet { sock: sock.clone(), blocked: blocked.clone() };
+    let (stream_tx, mut streams) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
+    if cfg.evict.is_some() || node.joining.is_some() {
+        net::listen_streams(cfg.listen, stream_tx).await?;
     }
     let rx = net.clone();
     let (events, _) = broadcast::channel::<String>(1024);
@@ -162,7 +190,7 @@ async fn run(cfg: Config) -> io::Result<()> {
         net: Box::new(net),
         stats: Stats::default(),
         hook: Box::new(|_, _| {}), // replay below must not re-log or re-announce
-        n,
+        n: node.n,
         fetch_after: cfg.fetch_after,
         rtx: cfg.rtx,
         hb: cfg.hb,
@@ -182,9 +210,12 @@ async fn run(cfg: Config) -> io::Result<()> {
         let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
     });
     node.resume(&mut cx);
-    cx.sim.at(0.0, Action::Advertise(cfg.id));
-    cx.sim.at(25.0, Action::Compact(cfg.id));
-    eprintln!("rfsa-daemon: node {} of {n} on {}, ingress {}", cfg.id, cfg.peers[cfg.id], cfg.socket);
+    cx.sim.at(0.0, Action::Advertise(node.i));
+    cx.sim.at(25.0, Action::Compact(node.i));
+    match &node.joining {
+        Some(seed) => eprintln!("rfsa-daemon: joining via {seed} from {}, ingress {}", cfg.listen, cfg.socket),
+        None => eprintln!("rfsa-daemon: node {} of {} on {}, ingress {}", node.i, node.n, cfg.listen, cfg.socket),
+    }
 
     // simulated ms = wall-clock ms since start, so the core runs unchanged in real time
     let start = Instant::now();
@@ -212,7 +243,7 @@ async fn run(cfg: Config) -> io::Result<()> {
             _ = tokio::time::sleep_until(wake.into()) => {}
             r = sock.recv_from(&mut buf) => match r {
                 Ok((len, from)) => {
-                    if let Some((src, msg)) = rx.decode(&buf[..len], from, &node.ledger.base) {
+                    if let Some((src, msg)) = rx.decode(&buf[..len], from, &node) {
                         cx.sim.t = now();
                         on_peer(src, msg, &mut node, &mut cx, &state, &log);
                     }
@@ -221,8 +252,8 @@ async fn run(cfg: Config) -> io::Result<()> {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(e) => eprintln!("rfsa-daemon: recv: {e}"),
             },
-            Some((src, bytes)) = streams.recv() => {
-                if let Some(msg) = rx.decode_from(src, &bytes, &node.ledger.base) {
+            Some((from, bytes)) = streams.recv() => {
+                if let Some((src, msg)) = rx.decode(&bytes, from, &node) {
                     cx.sim.t = now();
                     on_peer(src, msg, &mut node, &mut cx, &state, &log);
                 }
@@ -258,7 +289,7 @@ async fn run(cfg: Config) -> io::Result<()> {
     Ok(())
 }
 
-fn on_peer(src: usize, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &Path, log: &RefCell<wal::EventLog>) {
+fn on_peer(src: Option<usize>, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &Path, log: &RefCell<wal::EventLog>) {
     let snapshot = matches!(msg, Msg::Snapshot(_));
     node.on_msg(src, msg, cx);
     // an installed snapshot replaces the node: the event log no longer matches it
@@ -270,11 +301,12 @@ fn on_peer(src: usize, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &Path, lo
 }
 
 /// One ingress command and its reply; None means shut down.
-fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<usize>>) -> Option<Value> {
+fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<String>>) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
     };
     Some(match c["cmd"].as_str() {
+        Some("write") if node.joining.is_some() => json!({"error": "joining: not admitted yet, try again shortly"}),
         Some("write") if node.out.contains(&node.i) => json!({"error": "evicted: rejoining, try again shortly"}),
         Some("write") if valid_payload(&c["payload"], &node.ledger.base) => {
             json!({"id": node.emit(c["payload"].clone(), cx)})
@@ -284,14 +316,15 @@ fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
             tips.sort();
             json!({"balances": node.balances(), "checkpoint": node.ledger.base, "tips": tips,
-                   "delivered": node.delivered.len(), "epoch": node.epoch, "out": node.out})
+                   "delivered": node.delivered.len(), "epoch": node.epoch, "out": node.out,
+                   "id": node.joining.is_none().then_some(node.i), "peers": node.peers})
         }
         Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {
-            Ok(p) => {
-                *blocked.borrow_mut() = p;
+            Ok(p) if p.iter().all(|&j| j < node.peers.len()) => {
+                *blocked.borrow_mut() = p.into_iter().map(|j| node.peers[j].clone()).collect();
                 json!({"ok": true})
             }
-            Err(_) => json!({"error": "peers must be a list of node ids"}),
+            _ => json!({"error": "peers must be a list of node ids"}),
         },
         Some("shutdown") => return None,
         _ => json!({"error": "unknown cmd"}),

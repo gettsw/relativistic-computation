@@ -18,10 +18,15 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn spawn(id: usize, peers: &str, data: &Path, extra: &[&str]) -> Self {
+        Self::spawn_args(&[&["--id", &id.to_string(), "--peers", peers], extra].concat(), data)
+    }
+
+    /// A node with `args` (e.g. --listen ADDR --join ADDR) and the shared accounts and timings.
+    pub fn spawn_args(args: &[&str], data: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
-            .args(["--id", &id.to_string(), "--peers", peers, "--data", data.to_str().unwrap()])
+            .args(["--data", data.to_str().unwrap()])
             .args(["--accounts", "a=100,b=100", "--hb", "50", "--rtx", "200", "--fetch-after", "10"])
-            .args(extra)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

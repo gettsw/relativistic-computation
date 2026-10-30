@@ -208,8 +208,13 @@ other computer had received it yet.
   half remain, and carry on without it. The price: writes it accepted after the others last
   heard from it are dropped. It rejoins by copying a full snapshot from a peer (over TCP when
   it is too big for one UDP packet, so `--evict` also needs the TCP port of each peer address).
-- **The list of computers is fixed** when the daemons start. Adding one means restarting all of
-  them.
+- **Joining is one at a time, and not undone.** A new computer joins a running cluster with
+  `--join` (see the quick start); the others vote it in, one per round, without restarting.
+  A computer that leaves for good stays on everyone's list as voted out: the vote needs a
+  majority of the current members, not of everyone ever listed, so it doesn't block later
+  changes, but nothing removes the entry. If two members disagree about a change in the same
+  round (one votes to add a computer while another votes to remove a silent one), that round
+  stalls and no further membership change happens. Writes and final answers keep working.
 - **No security between computers.** They recognise each other by network address, and nothing is
   encrypted. Use it only on a network you trust.
 - **History is never fully forgotten.** Each computer remembers every event id it has seen, so
@@ -265,6 +270,16 @@ async def main():
 
 asyncio.run(main())
 ```
+
+**4. Add a fourth computer while the others run.** Give it its own address with `--listen` and
+any running computer's address with `--join`, plus the same `--accounts`:
+
+```bash
+rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --accounts alice=100,bob=100
+```
+
+The others vote it in as computer 3 and send it a copy of their state; it refuses writes until
+then (about one heartbeat). It remembers this in `node3`, so restart it with the same command.
 
 `write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has
 `state()`, `block(peers)` (pretends the network to those computers is cut, handy for experiments),
