@@ -39,7 +39,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # golden contract, 3-process cluster, crash recovery (benchmarks stay #[ignore]d)
+      # golden contract, 3-process clusters running both applications (bank ledger and kv
+      # register, so the engine stays generic), join, eviction, crash recovery (benchmarks stay
+      # #[ignore]d)
       - name: cargo test
         working-directory: rfsa-daemon
         run: cargo test --locked

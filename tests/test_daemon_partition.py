@@ -49,7 +49,7 @@ async def connect(path):
 
 
 def view(s):
-    return s["balances"], s["delivered"]
+    return s["state"], s["delivered"]
 
 
 async def states(clients):
@@ -75,7 +75,7 @@ async def main(exe):
             print("[+] Cluster online. Setting initial state...")
             await c0.write("deposit", "Alice", 100)
             for _ in range(500):
-                if all(s["balances"] == {"Alice": 100} for s in await states(clients)):
+                if all(s["state"] == {"Alice": 100} for s in await states(clients)):
                     break
                 await asyncio.sleep(0.01)
             else:
@@ -105,7 +105,7 @@ async def main(exe):
             elapsed_ms = (time.perf_counter() - start) * 1000
             print(f"[SUCCESS] Cluster converged identically in {elapsed_ms:.2f} ms (hb 50 ms)")
 
-            assert ss[0]["balances"] == {"Alice": 20}, ss[0]["balances"]
+            assert ss[0]["state"] == {"Alice": 20}, ss[0]["state"]
             print("[SUCCESS] Deterministic conflict resolution verified (balance = 20).")
             for c in clients:
                 await c.shutdown()

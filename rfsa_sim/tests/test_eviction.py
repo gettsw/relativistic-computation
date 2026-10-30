@@ -2,7 +2,7 @@
 memory), node 2's writes from the cut-off stretch become no-ops, and it rejoins from a snapshot."""
 import random
 
-from rfsa_sim.core.ledger import apply_entry
+from rfsa_sim.core.ledger import BankLedger, apply_entry
 from rfsa_sim.core.node import Cluster
 from rfsa_sim.core.transport import Sim, Transport
 
@@ -13,7 +13,7 @@ def run(t_evict, seed=0):
     sim, events, mem = Sim(), {}, []
     net = Transport(sim, random.Random(seed), base=5, jitter=2, loss=0.01)
     net.cut = lambda s, d: CUT[0] <= sim.t < CUT[1] and (s == 2) != (d == 2)
-    cl = Cluster(3, sim, net, {"a": 100}, fetch_after=10, rtx=200,
+    cl = Cluster(3, sim, net, BankLedger({"a": 100}), fetch_after=10, rtx=200,
                  hook=lambda i, ev: events.setdefault(ev.id, ev), t_evict=t_evict)
     cl.start(50, [(i, 25 + i) for i in range(3)])
     rng = random.Random(seed + 1)

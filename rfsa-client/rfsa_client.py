@@ -2,7 +2,7 @@ r"""Async client for rfsa-daemon's local socket (JSON lines, one reply per comma
 
     async with await Client.connect("/path/to/data/rfsa.sock") as c:   # or r"\\.\pipe\rfsa-7000"
         eid = await c.write("deposit", "a", 5)
-        print((await c.state())["balances"])
+        print((await c.state())["state"])
         async for msg in await c.updates():   # {"event": {...}} per delivery, {"lagged": n} if behind
             ...
 """
@@ -44,8 +44,12 @@ class Client:
         return reply
 
     async def write(self, op, acct, amt):
-        """Emit an event (op: deposit | withdraw | withdraw_if); returns its id."""
-        return (await self._call(cmd="write", payload={"op": op, "acct": acct, "amt": amt}))["id"]
+        """Bank ledger write (op: deposit | withdraw | withdraw_if); returns the event id."""
+        return await self.write_op({"op": op, "acct": acct, "amt": amt})
+
+    async def write_op(self, payload):
+        """Any operation of the daemon's application (--app), as a dict; returns the event id."""
+        return (await self._call(cmd="write", payload=payload))["id"]
 
     async def state(self):
         return await self._call(cmd="state")

@@ -16,7 +16,7 @@ from collections import Counter
 
 import numpy as np
 
-from ..core.ledger import apply_entry
+from ..core.ledger import BankLedger, apply_entry
 from ..core.node import HASH, Cluster
 from ..core.transport import Sim, Transport
 from .jitter_test import ACCOUNTS, CALM, SCENARIOS, WARM, halves, run_rfsa, workload
@@ -43,7 +43,7 @@ def run_dag(n, scen, work, duration, heal, seed, warm=WARM, hb=50.0, rtx=200.0, 
         if r[0] == n:
             r[3] = sim.t
 
-    cl = Cluster(n, sim, net, accounts, fetch_after, rtx, hook)
+    cl = Cluster(n, sim, net, BankLedger(accounts), fetch_after, rtx, hook)
     nodes = cl.nodes
     cl.start(hb, [(rng.uniform(0, hb), rng.uniform(0, 50)) for _ in nodes])
     sim.at(warm, lambda: net.set(**scen))

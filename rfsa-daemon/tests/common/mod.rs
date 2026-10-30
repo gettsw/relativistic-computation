@@ -69,12 +69,12 @@ impl Drop for Daemon {
 }
 
 /// Polls (every ms) until every daemon has delivered `writes` events with identical tips and
-/// balances; returns how long that took.
+/// state; returns how long that took.
 pub fn converge(ds: &mut [Daemon], writes: usize, within: Duration) -> Duration {
     let t0 = Instant::now();
     loop {
         let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
-        if s.iter().all(|x| x["delivered"] == writes && x["balances"] == s[0]["balances"] && x["tips"] == s[0]["tips"]) {
+        if s.iter().all(|x| x["delivered"] == writes && x["state"] == s[0]["state"] && x["tips"] == s[0]["tips"]) {
             return t0.elapsed();
         }
         assert!(t0.elapsed() < within, "no convergence within {within:?}: {s:#?}");

@@ -32,7 +32,7 @@ async def main(exe):
             assert len(eid) == 32, eid
             msg = await asyncio.wait_for(anext(feed), 2)
             assert msg["event"]["id"] == eid and msg["event"]["payload"]["amt"] == 5, msg
-            assert (await c.state())["balances"] == {"a": 105}
+            assert (await c.state())["state"] == {"a": 105}
             try:
                 await c.write("deposit", "nope", 1)
                 raise AssertionError("unknown account accepted")

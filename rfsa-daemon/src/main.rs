@@ -1,10 +1,12 @@
 //! Daemon: one replica per process, peers over UDP, driven in real time by the core scheduler.
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
-//!               --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10] [--socket PATH]
-//!               [--checkpoint 30000] [--evict MS]
+//!               [--app bank] --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10]
+//!               [--socket PATH] [--checkpoint 30000] [--evict MS]
 //!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --accounts a=100,b=100 ...
 //!
+//! --app picks the replicated application (src/apps, a sm::StateMachine): bank (the default; its
+//! accounts come from --accounts) or kv. Every node of a cluster must run the same one.
 //! --peers lists the founding nodes, this one included; a node's id is its position in the list.
 //! --join: a new node asks a running member to be admitted (a vote, see core/node.py), gets the
 //! next id and starts from a snapshot, refusing writes until then. Every node's peer list then
@@ -15,9 +17,12 @@
 //! address: a snapshot too big for one datagram arrives that way (see net.rs).
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
 //! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
-//!   {"cmd":"write","payload":{"op":"deposit","acct":"a","amt":5}}  -> {"id": ...}
-//!   {"cmd":"state"}                -> {"balances", "checkpoint", "tips", "delivered", "epoch", "out",
-//!                                        "id" (null while joining), "peers"}
+//!   {"cmd":"write","payload":OP}   -> {"id": ...}; OP is one of the application's operations, e.g.
+//!                                     {"op":"deposit","acct":"a","amt":5} (bank),
+//!                                     {"op":"cas","key":"k","expect":null,"val":"v"} (kv)
+//!   {"cmd":"state"}                -> {"state" (tentative), "checkpoint" (stable), "tips",
+//!                                        "delivered", "epoch", "out", "id" (null while joining),
+//!                                        "peers"}
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
@@ -37,18 +42,26 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rfsa_daemon::core::ledger::{valid_payload, Balances};
+use rfsa_daemon::apps::bank::{BankLedger, Balances};
+use rfsa_daemon::apps::kv::KvStore;
 use rfsa_daemon::core::node::{Action, Ctx, Msg, Node, Stats};
 use rfsa_daemon::net::{self, UdpNet};
 use rfsa_daemon::scheduler::Sim;
+use rfsa_daemon::sm::StateMachine;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon (--id N --peers ADDR,ADDR,... | --listen ADDR --join ADDR) --data DIR \
-                     --accounts NAME=AMT,... [--hb MS] [--rtx MS] [--fetch-after MS] [--socket PATH] \
-                     [--checkpoint MS] [--evict MS]";
+                     ([--app bank] --accounts NAME=AMT,... | --app kv) [--hb MS] [--rtx MS] [--fetch-after MS] \
+                     [--socket PATH] [--checkpoint MS] [--evict MS]";
+
+enum App {
+    Bank(Balances),
+    Kv,
+}
 
 struct Config {
     id: usize,
@@ -57,7 +70,6 @@ struct Config {
     join: Option<SocketAddr>,
     data: PathBuf,
     socket: String,
-    accounts: Balances,
     hb: f64,
     rtx: f64,
     fetch_after: f64,
@@ -65,7 +77,7 @@ struct Config {
     evict: Option<f64>,
 }
 
-fn parse_args() -> Result<Config, String> {
+fn parse_args() -> Result<(Config, App), String> {
     let mut m = HashMap::new();
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -90,13 +102,19 @@ fn parse_args() -> Result<Config, String> {
         let listen = *peers.get(id).ok_or("--id is not a position in --peers")?;
         (id, peers, listen, None)
     };
-    let accounts = get("accounts")?
-        .split(',')
-        .map(|kv| {
-            let (k, v) = kv.split_once('=').ok_or(format!("bad account {kv}, want NAME=AMT"))?;
-            Ok((k.to_string(), v.parse().map_err(|_| format!("bad amount in {kv}"))?))
-        })
-        .collect::<Result<Balances, String>>()?;
+    let app = match m.get("app").map_or("bank", String::as_str) {
+        "bank" => App::Bank(
+            get("accounts")?
+                .split(',')
+                .map(|kv| {
+                    let (k, v) = kv.split_once('=').ok_or(format!("bad account {kv}, want NAME=AMT"))?;
+                    Ok((k.to_string(), v.parse().map_err(|_| format!("bad amount in {kv}"))?))
+                })
+                .collect::<Result<Balances, String>>()?,
+        ),
+        "kv" => App::Kv,
+        a => return Err(format!("unknown --app {a}, want bank or kv")),
+    };
     let data: PathBuf = get("data")?.into();
     let socket = match m.get("socket") {
         Some(s) => s.clone(),
@@ -107,20 +125,20 @@ fn parse_args() -> Result<Config, String> {
     if !(checkpoint >= 1.0) {
         return Err("--checkpoint must be at least 1 ms".into());
     }
-    Ok(Config {
+    let cfg = Config {
         id,
         peers,
         listen,
         join,
         data,
         socket,
-        accounts,
         hb: ms("hb", 50.0)?,
         rtx: ms("rtx", 200.0)?,
         fetch_after: ms("fetch-after", 10.0)?,
         checkpoint,
         evict: m.get("evict").map(|v| v.parse().map_err(|_| "bad --evict")).transpose()?,
-    })
+    };
+    Ok((cfg, app))
 }
 
 /// Resolves on Ctrl-C / SIGINT, or on SIGTERM (systemd, Docker) where that exists.
@@ -140,25 +158,30 @@ async fn stop_signal() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let cfg = parse_args().unwrap_or_else(|e| {
+    let (cfg, app) = parse_args().unwrap_or_else(|e| {
         eprintln!("rfsa-daemon: {e}\n{USAGE}");
         std::process::exit(2)
     });
-    if let Err(e) = run(cfg).await {
+    let r = match app {
+        App::Bank(accounts) => run(cfg, BankLedger(accounts)).await,
+        App::Kv => run(cfg, KvStore::default()).await,
+    };
+    if let Err(e) = r {
         eprintln!("rfsa-daemon: {e}");
         std::process::exit(1)
     }
 }
 
-async fn run(cfg: Config) -> io::Result<()> {
+/// Host one replica of state machine `sm` (its initial state; state.json wins if present).
+async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     std::fs::create_dir_all(&cfg.data)?;
     let state = cfg.data.join("state.json");
     let peers: Vec<String> = cfg.peers.iter().map(SocketAddr::to_string).collect();
     let mut node = match std::fs::read(&state) {
-        Ok(b) => serde_json::from_slice::<Node>(&b).map_err(io::Error::other)?,
+        Ok(b) => serde_json::from_slice::<Node<S>>(&b).map_err(io::Error::other)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => match cfg.join {
-            Some(seed) => Node::joiner(cfg.listen.to_string(), seed.to_string(), cfg.accounts.clone()),
-            None => Node::new(cfg.id, peers.clone(), cfg.accounts.clone()),
+            Some(seed) => Node::joiner(cfg.listen.to_string(), seed.to_string(), sm),
+            None => Node::new(cfg.id, peers.clone(), sm),
         },
         Err(e) => return Err(e),
     };
@@ -289,7 +312,14 @@ async fn run(cfg: Config) -> io::Result<()> {
     Ok(())
 }
 
-fn on_peer(src: Option<usize>, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &Path, log: &RefCell<wal::EventLog>) {
+fn on_peer<S: StateMachine>(
+    src: Option<usize>,
+    msg: Msg,
+    node: &mut Node<S>,
+    cx: &mut Ctx,
+    state: &Path,
+    log: &RefCell<wal::EventLog>,
+) {
     let snapshot = matches!(msg, Msg::Snapshot(_));
     node.on_msg(src, msg, cx);
     // an installed snapshot replaces the node: the event log no longer matches it
@@ -300,22 +330,39 @@ fn on_peer(src: Option<usize>, msg: Msg, node: &mut Node, cx: &mut Ctx, state: &
     }
 }
 
+/// A client's payload as one of the application's operations, checked against the checkpoint and
+/// re-serialized, so the event carries exactly what peers will parse; or why not.
+fn op_payload<S: StateMachine>(p: &Value, base: &S) -> Result<Value, String> {
+    let op = S::Operation::deserialize(p).map_err(|e| format!("bad payload: {e}"))?;
+    base.check(&op).map_err(|e| e.to_string())?;
+    let v = serde_json::to_value(&op).map_err(|e| e.to_string())?;
+    if v["op"] == "evict" {
+        return Err("op \"evict\" is reserved for membership votes".into());
+    }
+    Ok(v)
+}
+
 /// One ingress command and its reply; None means shut down.
-fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<String>>) -> Option<Value> {
+fn command<S: StateMachine>(
+    line: &str,
+    node: &mut Node<S>,
+    cx: &mut Ctx,
+    blocked: &RefCell<HashSet<String>>,
+) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
     };
     Some(match c["cmd"].as_str() {
         Some("write") if node.joining.is_some() => json!({"error": "joining: not admitted yet, try again shortly"}),
         Some("write") if node.out.contains(&node.i) => json!({"error": "evicted: rejoining, try again shortly"}),
-        Some("write") if valid_payload(&c["payload"], &node.ledger.base) => {
-            json!({"id": node.emit(c["payload"].clone(), cx)})
-        }
-        Some("write") => json!({"error": "payload needs op deposit|withdraw|withdraw_if, a known acct, amt >= 0"}),
+        Some("write") => match op_payload(&c["payload"], &node.ledger.base) {
+            Ok(p) => json!({"id": node.emit(p, cx)}),
+            Err(e) => json!({"error": e}),
+        },
         Some("state") => {
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
             tips.sort();
-            json!({"balances": node.balances(), "checkpoint": node.ledger.base, "tips": tips,
+            json!({"state": node.state(), "checkpoint": node.ledger.base, "tips": tips,
                    "delivered": node.delivered.len(), "epoch": node.epoch, "out": node.out,
                    "id": node.joining.is_none().then_some(node.i), "peers": node.peers})
         }
@@ -333,16 +380,16 @@ fn command(line: &str, node: &mut Node, cx: &mut Ctx, blocked: &RefCell<HashSet<
 
 /// Save the whole node, then empty the event log it now covers. A crash in between only leaves
 /// log entries the checkpoint already holds, which replay skips.
-fn checkpoint_now(node: &Node, state: &Path, log: &mut wal::EventLog) -> io::Result<()> {
+fn checkpoint_now<S: StateMachine>(node: &Node<S>, state: &Path, log: &mut wal::EventLog) -> io::Result<()> {
     save(node, state)?;
     log.truncate()
 }
 
 /// Write-then-rename, so a crash mid-flush leaves the previous state intact, with both the file
 /// and the rename on disk before returning (the event log is emptied right after). On Unix the
-/// file is owner-only (0600) like the socket: it holds balances. The rename carries the mode
+/// file is owner-only (0600) like the socket: it holds application state. The rename carries the mode
 /// over, so an older world-readable state.json is replaced by a private one on the next save.
-fn save(node: &Node, path: &Path) -> io::Result<()> {
+fn save<S: StateMachine>(node: &Node<S>, path: &Path) -> io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     let mut f = std::fs::File::create(&tmp)?;

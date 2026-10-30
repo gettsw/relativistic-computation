@@ -8,8 +8,11 @@
   frontier  every `hb` ms each node sends its tips to every peer (replaces heartbeats + acks).
             Unknown tips trigger a sync: send my tips, get back everything beyond them
   stability j holds e  <=>  e is an ancestor of j's advertised tips (walked once every tip is
-            delivered here). Stable entries fold into the ledger checkpoint in canonical order
-            (height, author, id) and leave memory; nothing else is ever pruned
+            delivered here). Stable entries fold into the state machine's checkpoint in canonical
+            order (height, author, id) and leave memory; nothing else is ever pruned
+  app       payloads other than votes are operations of a pluggable state machine (core/ledger.py
+            StateMachine; the contract scenarios run the bank ledger). Snapshots carry its
+            snapshot() bytes and joiners restore() them
   members   with t_evict set, a node votes out peers it hasn't heard from for t_evict ms (a vote is
             an event: {"op": "evict", "epoch": k, "out": [[peer, highest seq seen from it], ...]}).
             Epoch k's change is decided once every node staying in voted for the same out-set, and
@@ -61,14 +64,15 @@ class CausalEvent:
 class Cluster:
     """What the nodes share: event loop, transport, timing, delivery hook, counters."""
 
-    def __init__(self, n, sim, net, accounts, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0):
-        """spares: extra nodes, outside the cluster at first, that ask node 0 to let them join."""
+    def __init__(self, n, sim, net, sm, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0):
+        """sm: the StateMachine every node starts from a copy of. spares: extra nodes, outside the
+        cluster at first, that ask node 0 to let them join."""
         self.sim, self.net, self.fetch_after, self.rtx, self.t_evict = sim, net, fetch_after, rtx, t_evict
         self.hook = hook or (lambda i, ev: None)  # hook(node index, event) on every delivery
         self.stats = defaultdict(int)
         self.stats.update(parents=[], attempts=[], fold_lag_h=[])
-        self.nodes = [Node(i, n, self, accounts) for i in range(n)]
-        self.nodes += [Node(None, 0, self, accounts, addr=str(k), join="0") for k in range(n, n + spares)]
+        self.nodes = [Node(i, n, self, sm.clone()) for i in range(n)]
+        self.nodes += [Node(None, 0, self, sm.clone(), addr=str(k), join="0") for k in range(n, n + spares)]
 
     def start(self, hb, offsets):
         """offsets[i] = (first advert, first compaction) delay; then every hb / 50 ms."""
@@ -82,7 +86,7 @@ class Cluster:
 
 
 class Node:
-    def __init__(self, i, n, cl, accounts, addr=None, join=None):
+    def __init__(self, i, n, cl, sm, addr=None, join=None):
         """i=None with join=a seed's address: a new node asking to join."""
         self.i, self.n, self.cl = i, n, cl
         self.addr, self.joining = addr if addr is not None else str(i), join
@@ -96,7 +100,7 @@ class Node:
         self.tips = {}                     # id -> height: the local frontier
         self.max_h = self.seq = 0
         self.known = [set() for _ in range(n)]  # known[j]: unstable ids j is known to hold
-        self.ledger = Ledger(accounts)
+        self.ledger = Ledger(sm)
         self.top = [0] * n                 # highest seq delivered from each author
         self.heard = [0.0] * n             # when each peer was last heard from
         self.epoch, self.out = 0, set()    # membership changes decided so far; who is evicted
@@ -220,9 +224,10 @@ class Node:
         self.cl.stats["snapshots"] += 1
         snap = dict(epoch=self.epoch, out=sorted(self.out), peers=list(self.peers),
                     void={a: [list(g) for g in gs] for a, gs in self.void.items()},
-                    base=dict(self.ledger.base), store=list(self.store.values()), delivered=sorted(self.delivered),
-                    tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
-        size = sum(e.size() for e in snap["store"]) + HASH * len(snap["delivered"]) + 16 * len(snap["base"]) + 8
+                    base=self.ledger.base.snapshot(), store=list(self.store.values()),
+                    delivered=sorted(self.delivered), tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
+        size = (sum(e.size() for e in snap["store"]) + HASH * len(snap["delivered"]) + self.ledger.base.wire_size()
+                + 8)
         self.send(j, "snapshot", snap, size)
 
     def on_snapshot(self, snap):
@@ -243,13 +248,14 @@ class Node:
         self.peers, self.n = list(snap["peers"]), len(snap["peers"])
         self.epoch, self.out = snap["epoch"], set(snap["out"])
         self.void = {a: [list(g) for g in gs] for a, gs in snap["void"].items()}
-        self.ledger.base, self.ledger.live, self.store, self.votes = dict(snap["base"]), {}, {}, {}
+        self.ledger.base.restore(snap["base"])
+        self.ledger.live, self.store, self.votes = {}, {}, {}
         for ev in snap["store"]:
             self.store[ev.id] = ev
             self.ledger.add(ev)
             if self.is_void(ev):
                 self.ledger.void(ev.id)
-            if ev.payload["op"] == "evict":
+            if ev.payload.get("op") == "evict":
                 self.votes.setdefault(ev.payload["epoch"], {})[ev.author] = ev
         self.delivered, self.tips = set(snap["delivered"]), dict(snap["tips"])
         self.max_h, self.top = snap["max_h"], list(snap["top"])
@@ -378,7 +384,7 @@ class Node:
             self.max_h = max(self.max_h, ev.height)
             self.top[ev.author] = max(self.top[ev.author], ev.seq)
             self.ledger.add(ev)
-            if ev.payload["op"] == "evict":
+            if ev.payload.get("op") == "evict":
                 self.votes.setdefault(ev.payload["epoch"], {})[ev.author] = ev
                 for g in self.void.get(ev.author, []):  # its first vote after eviction: back in
                     if g[1] is None and ev.payload["epoch"] > g[2]:
@@ -411,8 +417,11 @@ class Node:
                 k.discard(eid)
             del self.store[eid]
 
-    def balances(self):
-        return self.ledger.balances()
+    def state(self):
+        """The tentative state: the checkpoint plus every unstable operation, in canonical order."""
+        return self.ledger.state()
+
+    balances = state  # the bank ledger's name for it (the benchmarks call every system's balances())
 
     def footprint(self):
         return dict(store=len(self.store), pending=len(self.pending), ledger=len(self.ledger.live),

@@ -30,6 +30,7 @@ import os
 import sys
 from collections import Counter
 
+from .core.ledger import BankLedger
 from .core.node import Cluster
 from .core.transport import Sim
 
@@ -92,7 +93,8 @@ class ScriptNet:
             fate = "ok"
             self.sim.at(self.sc["delay"][src][dst], lambda: deliver(msg))
         body = (msg.id if kind in ("event", "fetch_reply") else [e.id for e in msg] if kind == "sync_reply"
-                else list(msg) if kind in ("frontier", "sync") else [msg["epoch"], msg["base"]] if kind == "snapshot"
+                else list(msg) if kind in ("frontier", "sync")
+                else [msg["epoch"], json.loads(msg["base"])] if kind == "snapshot"  # the bank's snapshot is JSON
                 else msg)
         self.log.append([self.sim.t, kind, src, dst, size, body, fate])
 
@@ -106,8 +108,8 @@ def run(sc):
         events[ev.id] = ev
         order[i].append(ev.id)
 
-    cl = Cluster(n, sim, ScriptNet(sim, sc, log), sc["accounts"], sc["fetch_after"], sc["rtx"], hook, sc.get("t_evict"),
-                 sc.get("spares", 0))
+    cl = Cluster(n, sim, ScriptNet(sim, sc, log), BankLedger(sc["accounts"]), sc["fetch_after"], sc["rtx"], hook,
+                 sc.get("t_evict"), sc.get("spares", 0))
     cl.start(sc["hb"], [(i, 25 + i) for i in range(total)])
     for t, i, payload in sc["writes"]:
         sim.at(t, lambda i=i, payload=payload: cl.nodes[i].emit(payload))

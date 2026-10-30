@@ -14,9 +14,11 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::core::ledger::valid_payload;
+use serde::Deserialize;
+
 use crate::core::node::{valid_vote, Action, Msg, Net, Node, MAX_NODES};
 use crate::scheduler::Sim;
+use crate::sm::StateMachine;
 
 pub const MAX_DATAGRAM: usize = 60_000; // under the 65,507-byte UDP payload limit
 const MAX_STREAM: u64 = 256 << 20;
@@ -50,9 +52,10 @@ impl UdpNet {
     }
 
     /// The sender's id (None if it isn't a member, as far as `node` knows) and the message, or None
-    /// if it is from a blocked peer, malformed, carries an event whose id or payload doesn't check
-    /// out, or comes from a stranger and is anything but a hello (or a snapshot, while joining).
-    pub fn decode(&self, buf: &[u8], from: SocketAddr, node: &Node) -> Option<(Option<usize>, Msg)> {
+    /// if it is from a blocked peer, malformed, carries an event whose id doesn't check out or whose
+    /// payload is neither a vote nor an operation of `S`, or comes from a stranger and is anything
+    /// but a hello (or a snapshot, while joining).
+    pub fn decode<S: StateMachine>(&self, buf: &[u8], from: SocketAddr, node: &Node<S>) -> Option<(Option<usize>, Msg)> {
         let from = from.to_string();
         if self.blocked.borrow().contains(&from) {
             return None;
@@ -70,7 +73,8 @@ impl UdpNet {
             _ => &[],
         };
         let ok = evs.iter().all(|e| {
-            let payload = valid_payload(&e.payload, &node.ledger.base) || valid_vote(&e.payload);
+            let p = &e.payload;
+            let payload = if p["op"] == "evict" { valid_vote(p) } else { S::Operation::deserialize(p).is_ok() };
             e.author < MAX_NODES && e.height < 1 << 53 && payload && e.id_matches()
         });
         ok.then_some((src, msg))

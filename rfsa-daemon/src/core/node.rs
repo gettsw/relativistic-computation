@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::event::{CausalEvent, HASH};
-use super::ledger::{Balances, Ledger};
+use super::ledger::Ledger;
 use super::prune::is_stable;
 use crate::scheduler::Sim;
+use crate::sm::StateMachine;
 
 #[derive(Serialize, Deserialize)]
 pub enum Msg {
@@ -32,7 +33,9 @@ pub struct Snapshot {
     pub out: BTreeSet<usize>,
     pub peers: Vec<String>,
     pub void: BTreeMap<usize, Vec<Gap>>,
-    pub base: Balances,
+    // ponytail: StateMachine::snapshot bytes go out as a JSON number array (~3.5x); hex or a
+    // binary frame if application states get big
+    pub base: Vec<u8>,
     pub store: Vec<CausalEvent>, // in insertion order
     pub delivered: Vec<String>,
     pub tips: Vec<(String, u64)>,
@@ -145,18 +148,19 @@ impl Ctx {
     }
 }
 
-pub struct Cluster {
-    pub nodes: Vec<Node>,
+pub struct Cluster<S: StateMachine> {
+    pub nodes: Vec<Node<S>>,
     pub cx: Ctx,
 }
 
-impl Cluster {
-    /// `spares` extra nodes, at indices n.., start outside the cluster and ask node 0 to join.
-    pub fn new(cx: Ctx, accounts: &Balances, spares: usize) -> Self {
+impl<S: StateMachine> Cluster<S> {
+    /// Every node starts from a copy of `sm`. `spares` extra nodes, at indices n.., start outside
+    /// the cluster and ask node 0 to join.
+    pub fn new(cx: Ctx, sm: &S, spares: usize) -> Self {
         let addr = |i: usize| i.to_string();
         let peers: Vec<String> = (0..cx.n).map(addr).collect();
-        let mut nodes: Vec<Node> = (0..cx.n).map(|i| Node::new(i, peers.clone(), accounts.clone())).collect();
-        nodes.extend((cx.n..cx.n + spares).map(|k| Node::joiner(addr(k), addr(0), accounts.clone())));
+        let mut nodes: Vec<Node<S>> = (0..cx.n).map(|i| Node::new(i, peers.clone(), sm.clone())).collect();
+        nodes.extend((cx.n..cx.n + spares).map(|k| Node::joiner(addr(k), addr(0), sm.clone())));
         Cluster { nodes, cx }
     }
 
@@ -181,7 +185,8 @@ fn never_synced() -> f64 {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Node {
+#[serde(bound = "")]
+pub struct Node<S: StateMachine> {
     pub i: usize, // meaningless while joining
     pub n: usize,
     #[serde(default)] // filled from --peers when loading a pre-join state.json
@@ -202,7 +207,7 @@ pub struct Node {
     pub max_h: u64,
     seq: u64,
     pub known: Vec<HashSet<String>>, // known[j]: unstable ids j is known to hold
-    pub ledger: Ledger,
+    pub ledger: Ledger<S>,
     #[serde(default)]
     top: BTreeMap<usize, u64>, // highest seq delivered from each author
     #[serde(skip)] // 0 = process start, like last_sync
@@ -225,8 +230,8 @@ pub struct Node {
     void: BTreeMap<usize, Vec<Gap>>,
 }
 
-impl Node {
-    pub fn new(i: usize, peers: Vec<String>, accounts: Balances) -> Self {
+impl<S: StateMachine> Node<S> {
+    pub fn new(i: usize, peers: Vec<String>, sm: S) -> Self {
         let n = peers.len();
         Node {
             i,
@@ -245,7 +250,7 @@ impl Node {
             max_h: 0,
             seq: 0,
             known: vec![HashSet::new(); n],
-            ledger: Ledger::new(accounts),
+            ledger: Ledger::new(sm),
             top: BTreeMap::new(),
             heard: BTreeMap::new(),
             epoch: 0,
@@ -260,8 +265,8 @@ impl Node {
     }
 
     /// A new node at `addr` that will ask `seed` to let it join.
-    pub fn joiner(addr: String, seed: String, accounts: Balances) -> Self {
-        let mut nd = Node::new(0, vec![String::new()], accounts);
+    pub fn joiner(addr: String, seed: String, sm: S) -> Self {
+        let mut nd = Node::new(0, vec![String::new()], sm);
         (nd.n, nd.peers, nd.known, nd.addr, nd.joining) = (0, vec![], vec![], addr, Some(seed));
         nd
     }
@@ -473,6 +478,9 @@ impl Node {
     /// Send a peer this node's state to start from. An evicted peer's events are held until it is
     /// back (pin); a new member's are held anyway, since stability waits for every member.
     fn serve(&mut self, j: usize, pin: bool, cx: &mut Ctx) {
+        let Ok(base) = self.ledger.base.snapshot() else {
+            return cx.stats.inc("snapshot_errors", 1); // the peer asks again
+        };
         self.served.insert(j, cx.sim.t);
         if pin {
             self.pinned.insert(j);
@@ -487,7 +495,7 @@ impl Node {
             out: self.out.clone(),
             peers: self.peers.clone(),
             void: self.void.clone(),
-            base: self.ledger.base.clone(),
+            base,
             store: store.into_iter().map(|(_, e)| e.clone()).collect(),
             delivered,
             tips: self.tips.clone(),
@@ -496,7 +504,7 @@ impl Node {
         };
         let size = snap.store.iter().map(CausalEvent::size).sum::<usize>()
             + HASH * snap.delivered.len()
-            + 16 * snap.base.len()
+            + self.ledger.base.wire_size()
             + 8;
         self.send(j, Msg::Snapshot(Box::new(snap)), size, cx);
     }
@@ -506,30 +514,36 @@ impl Node {
     fn on_snapshot(&mut self, snap: Snapshot, cx: &mut Ctx) {
         if self.joining.is_some() {
             if let Some(i) = snap.peers.iter().position(|p| *p == self.addr) {
-                (self.i, self.joining) = (i, None);
-                self.install(snap, cx);
+                if self.install(snap, cx) {
+                    (self.i, self.joining) = (i, None);
+                }
             }
             return;
         }
         if !snap.out.contains(&self.i)
             || snap.epoch < self.epoch
             || (self.out.contains(&self.i) && self.my_vote.is_some())
+            || !self.install(snap, cx)
         {
             return;
         }
-        self.install(snap, cx);
         let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
         self.vote((back, vec![]), cx);
     }
 
-    fn install(&mut self, snap: Snapshot, cx: &mut Ctx) {
+    /// False, changing nothing, if the application can't restore the snapshot's state.
+    fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
+        if self.ledger.base.restore(&snap.base).is_err() {
+            cx.stats.inc("bad_snapshots", 1);
+            return false;
+        }
         cx.stats.inc("installs", 1);
         self.n = snap.peers.len();
         self.peers = snap.peers;
         self.epoch = snap.epoch;
         self.out = snap.out;
         self.void = snap.void;
-        self.ledger = Ledger::new(snap.base);
+        self.ledger.live.clear();
         self.store.clear();
         self.votes.clear();
         self.stored = 0;
@@ -557,6 +571,7 @@ impl Node {
         self.my_add.clear();
         self.pinned.clear();
         self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
+        true
     }
 
     // --- receiving
@@ -748,7 +763,7 @@ impl Node {
         out.retain(|j| !self.pinned.contains(j));
         let pending: Vec<BTreeMap<usize, u64>> =
             self.votes.get(&self.epoch).map(|vs| vs.values().map(vote_out).collect()).unwrap_or_default();
-        for (h, author, eid, ..) in self.ledger.sorted_live() {
+        for (h, author, eid) in self.ledger.sorted_live() {
             let seq = self.store[&eid].1.seq;
             // a pending vote that hasn't seen this event may still make it void
             if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
@@ -763,7 +778,8 @@ impl Node {
         }
     }
 
-    pub fn balances(&self) -> Balances {
-        self.ledger.balances()
+    /// The tentative state: the checkpoint plus every unstable operation, in canonical order.
+    pub fn state(&self) -> S {
+        self.ledger.state()
     }
 }

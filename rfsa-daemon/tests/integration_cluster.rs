@@ -22,7 +22,7 @@ fn three_daemons_partition_and_heal() {
     ds[1].write("withdraw_if", "a", 60);
     ds[2].write("deposit", "b", 10);
     converge(&mut ds, 3, Duration::from_secs(2));
-    assert_eq!(ds[0].state()["balances"], json!({"a": 40, "b": 110}));
+    assert_eq!(ds[0].state()["state"], json!({"a": 40, "b": 110}));
 
     // partition {0, 1} | {2}; both sides keep writing
     ds[0].block(&[2]);
@@ -33,7 +33,7 @@ fn three_daemons_partition_and_heal() {
     sleep(Duration::from_millis(300));
     let (s0, s2) = (ds[0].state(), ds[2].state());
     assert_eq!((&s0["delivered"], &s2["delivered"]), (&json!(4), &json!(4)), "partition leaked");
-    assert_ne!(s0["balances"], s2["balances"]);
+    assert_ne!(s0["state"], s2["state"]);
 
     // heal: frontier adverts expose the gap, sync closes it
     for d in &mut ds {
@@ -41,7 +41,7 @@ fn three_daemons_partition_and_heal() {
     }
     let took = converge(&mut ds, 5, Duration::from_secs(1));
     eprintln!("partition healed in {took:?}");
-    assert_eq!(ds[0].state()["balances"], json!({"a": 45, "b": 90}));
+    assert_eq!(ds[0].state()["state"], json!({"a": 45, "b": 90}));
 
     // graceful shutdown flushes state; a restarted replica comes back with it
     for d in &mut ds {
@@ -49,7 +49,7 @@ fn three_daemons_partition_and_heal() {
     }
     let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
     let s = r.state();
-    assert_eq!((&s["balances"], &s["delivered"]), (&json!({"a": 45, "b": 90}), &json!(5)));
+    assert_eq!((&s["state"], &s["delivered"]), (&json!({"a": 45, "b": 90}), &json!(5)));
     r.shutdown();
 }
 
@@ -74,7 +74,7 @@ fn checkpoint_survives_a_crash() {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
-    assert_eq!(r.state()["balances"], json!({"a": 107, "b": 100}));
+    assert_eq!(r.state()["state"], json!({"a": 107, "b": 100}));
     r.shutdown();
     #[cfg(unix)]
     assert_eq!(mode(&state), 0o600);
@@ -99,7 +99,7 @@ fn crashed_node_catches_up_after_peers_fold() {
     ds[1].write("deposit", "a", 1);
     ds[0].write("deposit", "b", 1);
     converge(&mut ds, 4, Duration::from_secs(2));
-    assert_eq!(ds[0].state()["balances"], json!({"a": 106, "b": 104}));
+    assert_eq!(ds[0].state()["state"], json!({"a": 106, "b": 104}));
 }
 
 /// With --evict, a node cut off past the timeout is voted out: the other two keep finalizing, its
@@ -136,9 +136,9 @@ fn offline_node_is_evicted_and_rejoins() {
     for d in &mut ds {
         d.block(&[]);
     }
-    until(&mut ds, &|s| s.iter().all(|x| x["epoch"] == 2 && x["out"] == json!([]) && x["balances"] == s[0]["balances"]));
+    until(&mut ds, &|s| s.iter().all(|x| x["epoch"] == 2 && x["out"] == json!([]) && x["state"] == s[0]["state"]));
     let s2 = ds[2].state();
-    assert_eq!(s2["balances"], json!({"a": 5100, "b": 1}));
+    assert_eq!(s2["state"], json!({"a": 5100, "b": 1}));
     assert!(s2["delivered"].as_u64().unwrap() >= 5000);
     ds[2].write("deposit", "b", 1); // readmitted: its writes count again
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == json!({"a": 5100, "b": 2})));
@@ -178,13 +178,61 @@ fn new_node_joins_a_running_cluster() {
     ds[3].write("deposit", "b", 5); // admitted: its writes count
     ds[1].write("deposit", "b", 1);
     let done = json!({"a": 3100, "b": 106});
-    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done && x["balances"] == done));
+    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done && x["state"] == done));
 
     ds[3].shutdown();
     ds[3] = Daemon::spawn_args(&joiner, &dirs[3]); // --join is ignored once state.json exists
     ds[3].write("withdraw", "a", 100);
     let done = json!({"a": 3000, "b": 106});
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done) && s[3]["id"] == 3);
+}
+
+/// The same engine running another application, the key-value register (--app kv): racing cas on
+/// one key pick the same winner everywhere, a partition's tentative outcome is reversed on heal,
+/// a fourth node joins from the register's snapshot, and a bank payload is refused.
+#[test]
+fn kv_register_races_partitions_and_joins() {
+    let (peers, dirs) = setup("kv", 4);
+    let addrs: Vec<&str> = peers.split(',').collect();
+    let kv = ["--app", "kv"];
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &addrs[..3].join(","), &dirs[i], &kv)).collect();
+    let put = |d: &mut Daemon, op: Value| {
+        let r = d.cmd(json!({"cmd": "write", "payload": op}));
+        assert!(r["id"].is_string(), "{r}");
+    };
+    // all three claim "leader" at once: node 0's claim comes first in canonical order wherever
+    // the claims are concurrent, and every later claim expects the key absent
+    for (i, d) in ds.iter_mut().enumerate() {
+        put(d, json!({"op": "cas", "key": "leader", "expect": null, "val": format!("n{i}")}));
+    }
+    converge(&mut ds, 3, Duration::from_secs(2));
+    assert_eq!(ds[2].state()["state"], json!({"leader": "n0"}));
+
+    // split {0, 1} | {2}: both sides write "x" on the same frontier, so at the same height
+    ds[0].block(&[2]);
+    ds[1].block(&[2]);
+    ds[2].block(&[0, 1]);
+    put(&mut ds[0], json!({"op": "put", "key": "x", "val": "a"}));
+    put(&mut ds[2], json!({"op": "cas", "key": "x", "expect": null, "val": "b"}));
+    assert_eq!(ds[2].state()["state"]["x"], "b"); // tentative: node 2 hasn't seen the put
+    for d in &mut ds {
+        d.block(&[]);
+    }
+    converge(&mut ds, 5, Duration::from_secs(2));
+    let want = json!({"leader": "n0", "x": "a"}); // author 0 first: put, then the cas fails
+    assert_eq!(ds[2].state()["state"], want);
+
+    ds.push(Daemon::spawn_args(&["--listen", addrs[3], "--join", addrs[0], "--app", "kv"], &dirs[3]));
+    let t0 = Instant::now();
+    while ds[3].state()["id"] != 3 || ds[3].state()["state"] != want {
+        assert!(t0.elapsed() < Duration::from_secs(10), "joiner stuck: {}", ds[3].state());
+        sleep(Duration::from_millis(5));
+    }
+    let r = ds[3].cmd(json!({"cmd": "write", "payload": {"op": "deposit", "acct": "a", "amt": 1}}));
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("bad payload")), "{r}");
+    put(&mut ds[3], json!({"op": "put", "key": "y", "val": "z"}));
+    converge(&mut ds, 9, Duration::from_secs(2)); // 6 writes and the 3 votes admitting node 3
+    assert_eq!(ds[0].state()["state"]["y"], "z");
 }
 
 #[cfg(unix)]

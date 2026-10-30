@@ -116,7 +116,7 @@ async def run(exe, profile, n, rate, secs, tmp):
         t_heal = time.perf_counter()
         while time.perf_counter() - t_heal < 15:
             ss = [await c.state() for c in clients]
-            if all(s["delivered"] == len(sent) and s["balances"] == ss[0]["balances"] for s in ss):
+            if all(s["delivered"] == len(sent) and s["state"] == ss[0]["state"] for s in ss):
                 break
             await asyncio.sleep(0.01)
         settle = time.perf_counter() - t_heal
@@ -125,7 +125,7 @@ async def run(exe, profile, n, rate, secs, tmp):
         return dict(profile=profile, nodes=n, cores=cores, client=client, kb_node_s=kb_node_s, udp=udp, writes=len(sent), durable_per_s=len(durable) / secs,
                     ack_p99=pct(acks, 99) * 1e3, p50=pct(durable, 50) * 1e3, p95=pct(durable, 95) * 1e3,
                     p99=pct(durable, 99) * 1e3, lost=len(sent) - sum(len(seen.get(e, ())) == n for e in sent),
-                    converged=all(s["delivered"] == len(sent) and s["balances"] == ss[0]["balances"] for s in ss),
+                    converged=all(s["delivered"] == len(sent) and s["state"] == ss[0]["state"] for s in ss),
                     settle_ms=settle * 1e3, rss_mb=max(peak_rss_kb(p.pid) for p in procs) / 1024)
     finally:
         for t in subs:

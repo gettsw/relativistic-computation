@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use rfsa_daemon::apps::bank::BankLedger;
 use rfsa_daemon::core::event::CausalEvent;
 use rfsa_daemon::core::node::{Action, Cluster, Ctx, Msg, Net, Stats};
 use rfsa_daemon::scheduler::Sim;
@@ -39,7 +40,8 @@ impl Net for ScriptNet {
             Msg::SyncReply(evs) => json!(evs.iter().map(|e| &e.id).collect::<Vec<_>>()),
             Msg::Frontier(t) | Msg::Sync(t) => json!(t),
             Msg::Fetch(pid) | Msg::Hello(pid) => json!(pid),
-            Msg::Snapshot(s) => json!([s.epoch, s.base]),
+            // the bank ledger's snapshot is its balances as JSON
+            Msg::Snapshot(s) => json!([s.epoch, serde_json::from_slice::<Value>(&s.base).unwrap()]),
         };
         let fate = if cut {
             "cut"
@@ -81,8 +83,8 @@ fn run(sc: &Value) -> Value {
         hb: f("hb"),
         t_evict: sc["t_evict"].as_f64(),
     };
-    let accounts = sc["accounts"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap())).collect();
-    let mut cl = Cluster::new(cx, &accounts, total - n);
+    let bank: BankLedger = serde_json::from_value(sc["accounts"].clone()).unwrap();
+    let mut cl = Cluster::new(cx, &bank, total - n);
     cl.start(&(0..total).map(|i| (i as f64, 25.0 + i as f64)).collect::<Vec<_>>());
     for w in sc["writes"].as_array().unwrap() {
         let i = w[1].as_u64().unwrap() as usize;
@@ -100,7 +102,7 @@ fn run(sc: &Value) -> Value {
         .map(|(k, nd)| {
             json!({
                 "delivered": order[k],
-                "balances": nd.balances(),
+                "balances": nd.state(),
                 "checkpoint": nd.ledger.base,
                 "live": sorted(nd.ledger.live.keys()),
                 "store": sorted(nd.store.keys()),

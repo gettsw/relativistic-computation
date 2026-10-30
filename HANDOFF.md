@@ -1,8 +1,10 @@
-# Handoff: RFSA v0.2 (branch `claude/partition-heal-test-daemon-0e4343`)
+# Handoff: RFSA v0.3 (branch `claude/handoff-md-9cbd12`)
 
 ## State
 
-- Five commits ahead of `main`, **not pushed**, no PR. The working tree is clean, apart from this file.
+- This branch holds v0.2 (the five commits below, from `claude/partition-heal-test-daemon-0e4343`) plus v0.3, the pluggable state machine. **Not pushed**, no PR.
+- v0.3: the engine is generic over `sm::StateMachine` (`rfsa-daemon/src/sm.rs`). The bank ledger moved to `src/apps/bank.rs`; `src/apps/kv.rs` is a second application, a key-value register. The daemon picks one with `--app bank|kv`. The Python simulator takes a `StateMachine` instance (`rfsa_sim/core/ledger.py`), and both golden contracts still match byte for byte.
+- v0.3 breaks two interfaces: the `state` reply's `balances` key is now `state`, and old `state.json` files with unstable entries no longer load, because the entry format changed.
 - Every test below passed on the last run.
 
 | Commit | What |
@@ -18,9 +20,12 @@
 - `rfsa_sim/core/node.py`: the Python reference replica. Its docstring is the protocol spec.
 - `rfsa_sim/contract.py` and `contract_golden.json`: scripted scenarios. The Rust port must reproduce the golden file byte for byte. The scenarios are conflict, lost-parent, partition-heal, evict-rejoin and join.
 - `rfsa-daemon/`: the Rust daemon.
-  - `src/core/node.rs`: a port of `node.py`.
+  - `src/sm.rs`: the `StateMachine` trait, the interface an application implements.
+  - `src/core/node.rs`: a port of `node.py`, generic over the state machine.
+  - `src/core/ledger.rs`: the state machine's checkpoint plus the unstable operations, replayed in canonical order.
+  - `src/apps/bank.rs`, `src/apps/kv.rs`: the two applications.
   - `src/net.rs`: UDP, plus TCP for snapshots.
-  - `src/main.rs`: command-line flags, the write-ahead log, `state.json`, and the local socket ingress.
+  - `src/main.rs`: command-line flags (`--app` included), the write-ahead log, `state.json`, and the local socket ingress.
 - `rfsa-client/`: the Python client and `test_client.py`.
 - `tests/`: tests that start real daemons.
   - `test_daemon_partition.py`.
@@ -57,6 +62,10 @@ Environment notes for this Windows machine:
   - The snapshot now carries `peers`.
 - **Messages from strangers.** A message from an address outside `peers` is dropped, except a `hello`, and a snapshot while the node is joining.
 - **`deliver` counts votes first.** It tallies votes before delivering an event whose author is unknown, because the votes admitting that author can arrive in the same batch.
+- **Event payloads stay `serde_json::Value`.** An event id is the hash of its canonical JSON, so the payload is kept in the form that gets hashed. The typed `S::Operation` is parsed once on delivery (`Ledger::add`) and on decode. The client's write is parsed, checked against the checkpoint (`StateMachine::check`) and re-serialized before it is emitted, so every node parses exactly what was hashed.
+- **`apply` returning Err is a no-op, not a failure.** Every replica gets the same Err, so the operation stays in the order with no effect. Peers' operations skip `check`, so `apply` has to reject anything it can't handle; the bank ledger runs `check` inside `apply`.
+- **`"op": "evict"` is reserved** for votes. Ingress refuses an operation that serializes to it.
+- **`wire_size` exists for the golden file.** The simulator charges 16 bytes per account for a snapshot's state, and the golden send log records that size.
 
 ## Known limits (in the README and RESULTS.md)
 
@@ -71,6 +80,8 @@ Environment notes for this Windows machine:
   - `--join` is ignored once `state.json` exists.
 - **No authentication.** Peers trust each other's addresses, and anyone can send a hello.
 - **Weak Raft baseline:** no batching, PreVote or CheckQuorum.
+- **Applications are compiled in.** The host loop lives in `main.rs`, which picks an application with `--app`. An out-of-tree application would need the host moved into the library.
+- **Snapshot state is a JSON number array** on the wire, about 3.5 bytes per byte. That is fine for the two applications here; use hex or a binary frame once an application's state gets large.
 
 ## Suggested next steps
 
