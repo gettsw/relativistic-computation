@@ -10,6 +10,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{converge, setup, Daemon};
+use rfsa_daemon::core::event::CausalEvent;
+use rfsa_daemon::core::node::Msg;
 use serde_json::{json, Value};
 
 #[test]
@@ -257,6 +259,46 @@ fn backlog_cap_refuses_writes_until_final() {
         sleep(Duration::from_millis(5));
     }
     ds[0].write("deposit", "a", 1);
+}
+
+/// The test plays node 1 over UDP: it sends node 0 an event, node 0 crashes (hard kill), restarts,
+/// and gets the identical datagram again. It must be recognised as a duplicate, not applied twice,
+/// and node 0's own sequence numbers and per-author table must carry on where they were. Once
+/// recovered from the event log alone (no checkpoint yet), once from a checkpoint.
+#[test]
+fn duplicate_event_after_crash_is_not_reapplied() {
+    for (name, checkpoint) in [("dup-log", "600000"), ("dup-ckpt", "100")] {
+        let (peers, dirs) = setup(name, 2);
+        let addrs: Vec<&str> = peers.split(',').collect();
+        let node1 = std::net::UdpSocket::bind(addrs[1]).unwrap();
+        let ev = CausalEvent::new(1, 1, 1, vec![], json!({"op": "deposit", "acct": "a", "amt": 5}));
+        let dgram = serde_json::to_vec(&Msg::Event(ev)).unwrap();
+        let args = ["--checkpoint", checkpoint];
+        let mut d = Daemon::spawn(0, &peers, &dirs[0], &args);
+        d.write("deposit", "b", 1); // node 0's own seq 1
+        node1.send_to(&dgram, addrs[0]).unwrap();
+        let t0 = Instant::now();
+        while d.state()["delivered"] != 2 {
+            assert!(t0.elapsed() < Duration::from_secs(2), "{name}: event never delivered");
+            sleep(Duration::from_millis(5));
+        }
+        sleep(Duration::from_millis(300)); // a few adverts (the log is synced before each) or checkpoints
+        d.child.kill().unwrap();
+        d.child.wait().unwrap();
+
+        let mut d = Daemon::spawn(0, &peers, &dirs[0], &args);
+        assert_eq!(d.state()["state"], json!({"a": 105, "b": 101}), "{name}: lost in the crash");
+        for _ in 0..3 {
+            node1.send_to(&dgram, addrs[0]).unwrap(); // late retransmits of the same event
+        }
+        d.write("deposit", "b", 1); // node 0's own seq 2
+        sleep(Duration::from_millis(200));
+        let s = d.state();
+        assert_eq!((&s["state"], &s["delivered"]), (&json!({"a": 105, "b": 102}), &json!(3)), "{name}: {s}");
+        d.shutdown();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
+        assert_eq!((&saved["seq"], &saved["top"]), (&json!(2), &json!({"0": 2, "1": 1})), "{name}");
+    }
 }
 
 #[cfg(unix)]
