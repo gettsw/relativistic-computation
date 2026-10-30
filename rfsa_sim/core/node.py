@@ -21,7 +21,11 @@
             stability stops waiting for it. Until then nothing a pending vote hasn't seen is folded
   rejoin    a member that hears from an evicted node sends it a snapshot of its state. The node
             installs it and votes itself back in; members second that vote, and until the decision
-            the server and the seconders keep holding events for it
+            the server and the seconders keep holding events for it. A node that has folded further
+            than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards.
+            Its writes past the cut that the snapshot lacks are gone once it installs, so when its
+            vote back in arrives, pending events from that gap stop waiting for their parents (a
+            member that delivered one advertises it, and sync brings it back)
   join      a new node knows only a seed's address and has no id. It sends "hello" (its address)
             until it holds a snapshot. Members pass the hello to the sponsor, the lowest-id member,
             which votes to add the address ({"op": "evict", ..., "add": [addr]}, out unchanged);
@@ -215,6 +219,27 @@ class Node:
     def is_void(self, ev):
         return any(lo < ev.seq and (hi is None or ev.seq < hi) for lo, hi, _ in self.void.get(ev.author, []))
 
+    def gone(self, ev):
+        """Void, and its author has voted back in since: the author replaced its own events with a
+        snapshot's, so ev's ancestors may exist nowhere."""
+        return any(lo < ev.seq and hi is not None and ev.seq < hi for lo, hi, _ in self.void.get(ev.author, []))
+
+    def drop_gone(self, eid):
+        """Stop waiting for a pending gone event's parents, unless an event here waits for it."""
+        ev = self.pending.get(eid)
+        if ev is None or eid in self.waiting or not self.gone(ev):
+            return
+        del self.pending[eid]
+        self.cl.stats["dropped_void"] += 1
+        for p in ev.parents:
+            w = self.waiting.get(p)
+            if w and eid in w:
+                w.remove(eid)
+                if not w:
+                    del self.waiting[p]
+                    self.requested.pop(p, None)  # its fetch timer finds it gone and stops
+                    self.drop_gone(p)
+
     def serve(self, j, pin=True):
         """Send a peer this node's state to start from. An evicted peer's events are held until it
         is back (pin); a new member's are held anyway, since stability waits for every member."""
@@ -224,7 +249,7 @@ class Node:
         self.cl.stats["snapshots"] += 1
         snap = dict(epoch=self.epoch, out=sorted(self.out), peers=list(self.peers),
                     void={a: [list(g) for g in gs] for a, gs in self.void.items()},
-                    base=self.ledger.base.snapshot(), store=list(self.store.values()),
+                    base=self.ledger.base.snapshot(), folded=self.ledger.folded, store=list(self.store.values()),
                     delivered=sorted(self.delivered), tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
         size = (sum(e.size() for e in snap["store"]) + HASH * len(snap["delivered"]) + self.ledger.base.wire_size()
                 + 8)
@@ -248,15 +273,22 @@ class Node:
         self.peers, self.n = list(snap["peers"]), len(snap["peers"])
         self.epoch, self.out = snap["epoch"], set(snap["out"])
         self.void = {a: [list(g) for g in gs] for a, gs in snap["void"].items()}
-        self.ledger.base.restore(snap["base"])
+        mine = self.ledger.folded > snap["folded"]  # this node has folded further: keep its checkpoint
+        if mine:
+            self.cl.stats["kept_checkpoint"] += 1
+        else:
+            self.ledger.base.restore(snap["base"])
+            self.ledger.folded = snap["folded"]
         self.ledger.live, self.store, self.votes = {}, {}, {}
         for ev in snap["store"]:
+            if ev.payload.get("op") == "evict":
+                self.votes.setdefault(ev.payload["epoch"], {})[ev.author] = ev
+            if mine and (ev.height, ev.author, ev.id) <= self.ledger.folded:
+                continue  # in the checkpoint already, or a voided no-op
             self.store[ev.id] = ev
             self.ledger.add(ev)
             if self.is_void(ev):
                 self.ledger.void(ev.id)
-            if ev.payload.get("op") == "evict":
-                self.votes.setdefault(ev.payload["epoch"], {})[ev.author] = ev
         self.delivered, self.tips = set(snap["delivered"]), dict(snap["tips"])
         self.max_h, self.top = snap["max_h"], list(snap["top"])
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
@@ -400,7 +432,8 @@ class Node:
 
     # --- housekeeping
     def compact(self):
-        """Fold the longest stable canonical prefix; folded events leave the store."""
+        """Fold the longest stable canonical prefix; folded events leave the store. Then drop the
+        pending events whose parents may never come (drop_gone)."""
         if self.i is None:
             return
         out = (self.out if self.my_vote is None else self.out & self.my_vote[0]) - self.pinned
@@ -416,6 +449,8 @@ class Node:
             for k in self.known:
                 k.discard(eid)
             del self.store[eid]
+        for eid in list(self.pending):
+            self.drop_gone(eid)
 
     def state(self):
         """The tentative state: the checkpoint plus every unstable operation, in canonical order."""

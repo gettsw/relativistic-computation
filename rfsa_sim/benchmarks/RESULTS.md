@@ -546,6 +546,122 @@ bytes are loopback bytes delivered, per node; UDP drops are the namespace's Rcvb
   failed sends at 20+ nodes under chaos, because one queue carried every daemon's traffic; that
   measured the queue, not the protocol.
 
+## 14. Clock faults: lease reads, ReadIndex and v0.3 (5 nodes, simulator)
+
+`python -m rfsa_sim.benchmarks.clock_chaos` (CI runs `--gate` with seed 1). This asks whether
+clock faults break Raft's time-based reads, and whether they break v0.3.
+
+**Setup.**
+- **Load:** 5 nodes, 300 writes/s and 300 reads/s for 8 s, then a calm network.
+- **The faulty node:** one node gets the fault. For Raft it is the leader when the load starts; v0.3 uses the same index.
+- **What a fault does:**
+  - A clock fault changes how fast that node's timers run and every time it reads.
+  - A pause stops the node and queues everything addressed to it. Its clock either keeps running (SIGSTOP) or freezes (a suspended VM).
+  - Isolation cuts the node off from its peers, but clients can still reach it.
+- **Raft:** both read modes run PreVote, and followers ignore a RequestVote that arrives within the 500 ms minimum election timeout of hearing from the leader.
+  - Lease reads are answered locally for 400 ms of the leader's own clock. When the lease has lapsed, they fall back to ReadIndex.
+  - ReadIndex reads wait for a heartbeat round that started after the read arrived.
+- **What counts as stale:** a read is stale if it misses a write that committed before the read was issued.
+- **v0.3:** eviction is on (`t_evict` 1 s), because it is the only part of v0.3 that reads a clock.
+- **Coverage:** seeds 1–6 on two networks: calm, and severe (15% loss). Ranges below are over the seeds; 432 runs in all.
+- **v0.3 version:** with the two rejoin fixes described at the end of this section. The numbers before them are given there.
+
+| network | fault | lease Raft: stale reads (seeds with any) | ReadIndex: stale | v0.3: checkpoint backwards | v0.3: lost | v0.3: voided | v0.3: reversed | v0.3: settle ms | v0.3: orphans |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| calm | healthy | 0 (0/6) | 0 | 0 | 0 | 0 | 11–38 | 250 | 0 |
+| calm | drift 200 ms/min slow (3,333 ppm) | 0 (0/6) | 0 | 0 | 0 | 0 | 12–29 | 250 | 0 |
+| calm | drift 10% slow | 0 (0/6) | 0 | 0 | 0 | 0 | 10–32 | 250 | 0 |
+| calm | drift 50% fast | 0 (0/6) | 0 | 0 | 0 | 0 | 13–36 | 250 | 0 |
+| calm | isolated 2 s (correct clock or 10% slow) | 0 (0/6) | 0 | 0 | 0 | 105–132 | 11–43 | 250 | 0 |
+| calm | isolated 2 s, 30% slow | 0 (0/6) | 0 | 0 | 0 | 105–132 | 14–33 | 250 | 0 |
+| calm | isolated 2 s, 50% slow | 0–13 (4/6) | 0 | 0 | 0 | 105–132 | 14–48 | 250 | 0 |
+| calm | isolated 2 s, 90% slow | 74–92 (6/6) | 0 | 0 | 0 | 104–132 | 11–45 | 750 | 0 |
+| calm | paused 5 s (clock running or frozen) | 0 (0/6) | 0 | 0 | 0 | 51–65 | 10–38 | 250 | 0 |
+| calm | paused 5 s frozen, then isolated | 0 (0/6) | 0 | 0 | 0 | 51–65 | 10–40 | 250 | 0 |
+| severe | healthy | 0 (0/6) | 0 | 0 | 0 | 0 | 64–148 | 500–750 | 0 |
+| severe | drift (200 ms/min, 10% slow, 50% fast) | 0 (0/6) | 0 | 0 | 0 | 0 | 54–161 | 500–750 | 0 |
+| severe | isolated 2 s (correct clock to 30% slow) | 0 (0/6) | 0 | 0 | 0 | 108–159 | 61–156 | 500–750 | 0 |
+| severe | isolated 2 s, 50% slow | 0 (0/6) | 0 | 0 | 0 | 126–162 | 64–140 | 750–1,000 | 0 |
+| severe | isolated 2 s, 90% slow | 0–34 (3/6) | 0 | 0 | 0 | 125–150 | 73–147 | 1,250 | 0 |
+| severe | paused 5 s (clock running or frozen) | 0 (0/6) | 0 | 0 | 0 | 268–333 | 61–151 | 500–750 | 0 |
+| severe | paused 5 s frozen, then isolated | 0 (0/6) | 0 | 0 | 0 | 325–392 | 63–147 | 500–750 | 0 |
+
+What the columns mean:
+- **Settle:** time after the network heals until every replica holds the same events and has folded all of them.
+- **Voided:** writes that were acknowledged and then voided by an eviction.
+- **Reversed:** tentative `withdraw_if` outcomes that changed later.
+- **Orphans:** events still waiting for their parents after settling, re-fetched forever. Nonzero before the second fix below.
+
+**Clock drift alone broke nothing.** The 200 ms per minute drift (3,333 ppm), 10% slow and 50% fast
+gave no stale lease reads and left v0.3 unchanged. A lease 20% shorter than the election timeout
+absorbs any rate error below 20%; quartz drifts 10–100 ppm.
+
+**Lease reads went stale only past their margin, and only with a partition.** The leader had to be
+cut off from its peers and its clock had to run below 0.8 times real time.
+- **50% slow:** 0–13 stale reads (4 of 6 seeds).
+- **90% slow:** 74–92 stale reads on every seed (calm network).
+- **30% slow:** never stale. That is unsafe in theory, but the new leader would have to be elected and commit within the extra 171 ms the lease stretched to.
+- **Severe network:** elections are slower, so the window rarely opens (0–34 stale, 3 of 6 seeds).
+- **Pauses:** a 5 s pause never caused a stale read, with the clock running or frozen. On resume, the old leader handles the queued messages that carry the new term before it handles a read, so it steps down first.
+
+**ReadIndex never served a stale read** in its 144 runs, because it has no clock in its read
+path. This is the fair no-clock baseline: Raft can serve linearizable reads without trusting time,
+at the cost of one heartbeat round per batch of reads.
+
+**v0.3 kept its own guarantees under every fault.** Every replica ended equal to the canonical
+replay, no write that wasn't voided was lost, and no checkpoint went backwards. Before the rejoin
+fixes below, one did, through a defect rather than a clock. That isn't the same promise as linearizable reads. v0.3 never
+offers those: tentative outcomes changed 10–166 times per run, under healthy clocks too. "Clocks
+can't break v0.3" is true only because v0.3 promises less.
+
+**Clocks still reach v0.3, through its timers.** A node whose clock runs 90% slow advertises its
+frontier ten times less often. Finality then settles in 750 ms instead of 250 ms (calm network),
+and 1,250 ms instead of 500–750 ms (severe). Eviction is timer-driven as well, but drift never
+caused one: only isolation and pauses did.
+
+**The cost v0.3 pays is voided writes.** An isolated or paused node keeps acknowledging writes that
+the eviction then voids:
+- 104–162 per 2 s isolation;
+- 268–392 per 5 s pause, on the severe network. Writes queued during the pause are accepted when the node resumes, before it learns it was voted out.
+
+Raft never acknowledges those writes, because they never commit. A tentative acknowledgement is
+within v0.3's stated guarantee, but clients see acknowledged writes vanish.
+
+**Raft's gaps were in availability, not safety.** On the severe network a one-way delay can reach
+500 ms, so a round trip can take up to 1 s, which is longer than the 500–1000 ms election timeout. PreVote adds a round, so
+elections can fail for seconds. 4 of the 144 severe-network Raft runs left reads unanswered after
+20 retries: at most 438 reads, about 6 s without a leader. Clocks play no part; it also happens
+with a correct clock.
+
+**Two v0.3 defects found and fixed, both in eviction and rejoin, not caused by clocks.** Both are
+fixed in `node.py` and `node.rs`. The contract scenario `rejoin-ahead` reproduces both, so the golden
+file now holds the Rust port to the fix.
+1. **The checkpoint went backwards on rejoin.** Seed 4, severe network, isolated 2 s, 50% slow:
+   - At 3.1 s the faulty node had folded the cluster's first writes.
+   - At 5.1 s it rejoined and installed a snapshot from a member that had not folded them yet.
+   - For 5 s its "final" checkpoint had lost writes it had already reported as final, until it folded them again.
+   - The end state was correct.
+   - **Cause:** `install` replaced the checkpoint with the snapshot's, however far the serving member had folded. A member that learns of the eviction just before the node's first message after the heal serves it before it can fold without the node.
+   - **Fix:** the ledger records the greatest canonical key it has folded, and a snapshot carries it. A node that has folded further keeps its own checkpoint, and takes only the snapshot's entries past it. It still takes the snapshot's membership, void gaps and votes.
+   - **Why not refuse the snapshot:** a refused node would wait for a member to catch up. Under steady load it keeps folding as fast as the members do, so it might never rejoin.
+   - **After:** this happened in 1 of the 144 v0.3 runs (the seed 4 run above), which now passes.
+2. **Orphaned voided events.** A rejoining node discards its own voided writes that no peer had seen, but some of them had already reached peers.
+   - Their children stayed pending on those peers for good, and the peers re-fetched the missing parents every 200 ms: 4–143 orphans per isolation run, and 5,763 fetch requests in one 30 s run.
+   - No write that matters depends on them, so state and finality were unaffected. It was a memory and traffic leak.
+   - **Fix:** in each compaction, a node drops a pending event once two things hold: it is void under a gap its author has closed by voting back in, and no event here waits for it. It also cancels fetches that only that event wanted.
+   - **Why this is safe:** an author that voted back in has replaced its own events with a snapshot, so nothing else will supply those parents. If a live member did deliver the event, its frontier advert brings the event back by sync. A gap still open (the author not yet back) is left alone. Until its author's vote back in arrives, an event past that vote looks void too.
+   - **After:** no orphans in any run, and the gate now requires that. On seeds 1 and 4 (48 v0.3 runs):
+     - fetch requests fell 13% (89,640 to 78,094), and failed fetches 53% (19,998 to 9,490);
+     - events resent by sync rose 1.2%;
+     - the total settle time fell from 37.3 s to 24.8 s;
+     - no event was dropped more than twice on one node, so there is no drop-and-refetch loop.
+   - **Settle after a 5 s pause:** on the severe network it fell from 3,750–4,750 ms to 500–750 ms. Most likely, peers no longer wait out fetch rounds for parents that only the paused node had.
+   - **Still open:** an evicted node that never comes back leaves its gap open. Peers keep fetching the parents of the few of its voided events they hold pending.
+
+**Not covered.**
+- **HLC and TrueTime systems.** Neither system here compares clock readings across nodes, so a constant offset changes nothing for either. Comparing against Spanner's commit wait would need a transaction model this harness doesn't have.
+- **Real-process pauses.** Pauses are simulated; SIGSTOP on real daemons isn't tested.
+
 ## Summary against the stated goals
 
 | Goal | Result |
@@ -561,3 +677,4 @@ bytes are loopback bytes delivered, per node; UDP drops are the namespace's Rcvb
 | A safe pruning window with margin | Boundary found: compaction completes if and only if the window is at least the largest stability lag (about 4 s here, exact to one height); p99 is not enough. Age pruning never saved memory; prune only stable events. |
 | DAG traffic advantage grows with density | Not met: about 5.8x over VC+sync from 80 to 160 nodes (5.0x at 40), flat; DAG bytes still about n^1.9 because frontier adverts go all-to-all. |
 | v0.2 p99 under 10-15% loss below 700 ms, ahead of Raft | Partly met: 538 ms at 10% loss (Raft 1,577); 1,131 ms at 15% loss (Raft 2,248). p50 is about 2x Raft's. Converged with nothing lost in every run. |
+| Safety that doesn't depend on clocks (v0.3 vs time-based Raft reads) | Met for v0.3's own, weaker guarantees under every clock fault. But drift alone didn't break lease reads either: it took a partition plus a clock running below 0.8x. ReadIndex Raft is clock-free and was never stale. Found and fixed 2 v0.3 rejoin defects (checkpoint regression, orphaned voided events). |

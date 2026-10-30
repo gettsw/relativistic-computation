@@ -11,16 +11,21 @@ use crate::sm::StateMachine;
 /// None for a membership vote, a voided write, or a payload this application can't parse.
 pub type Entry<O> = (u64, usize, String, Option<O>);
 
+/// An entry's place in the canonical order: (height, author, id).
+pub type Key = (u64, usize, String);
+
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Ledger<S: StateMachine> {
     pub base: S,
     pub live: HashMap<String, Entry<S::Operation>>,
+    #[serde(default)]
+    pub folded: Option<Key>, // the greatest key in the checkpoint
 }
 
 impl<S: StateMachine> Ledger<S> {
     pub fn new(base: S) -> Self {
-        Ledger { base, live: HashMap::new() }
+        Ledger { base, live: HashMap::new(), folded: None }
     }
 
     pub fn add(&mut self, ev: &CausalEvent) {
@@ -38,6 +43,7 @@ impl<S: StateMachine> Ledger<S> {
     /// Move a stable entry into the checkpoint. Callers fold in canonical order.
     pub fn fold(&mut self, eid: &str) {
         let ent = self.live.remove(eid).expect("fold of unknown entry");
+        self.folded = self.folded.take().max(Some((ent.0, ent.1, ent.2.clone())));
         if let Some(op) = &ent.3 {
             let _ = self.base.apply(op); // Err: a no-op on every replica
         }

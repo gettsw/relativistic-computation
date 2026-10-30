@@ -79,10 +79,11 @@ def _apply(sm, op):
 
 class Ledger:
     """live: event_id -> (height, author, event_id, op), sorted = canonical order (ids are unique);
-    op is None for a membership vote or a voided write."""
+    op is None for a membership vote or a voided write. folded: the greatest (height, author, id)
+    in the checkpoint, () before any."""
 
     def __init__(self, sm: StateMachine):
-        self.base, self.live = sm, {}
+        self.base, self.live, self.folded = sm, {}, ()
 
     def add(self, ev):
         op = None if ev.payload.get("op") == "evict" else ev.payload
@@ -94,7 +95,9 @@ class Ledger:
 
     def fold(self, eid):
         """Move a stable entry into the checkpoint. Callers fold in canonical order."""
-        _apply(self.base, self.live.pop(eid)[OP])
+        ent = self.live.pop(eid)
+        self.folded = max(self.folded, ent[:OP])
+        _apply(self.base, ent[OP])
 
     def state(self):
         s = self.base.clone()

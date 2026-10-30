@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::event::{CausalEvent, HASH};
-use super::ledger::Ledger;
+use super::ledger::{Key, Ledger};
 use super::prune::is_stable;
 use crate::scheduler::Sim;
 use crate::sm::StateMachine;
@@ -36,6 +36,8 @@ pub struct Snapshot {
     // ponytail: StateMachine::snapshot bytes go out as a JSON number array (~3.5x); hex or a
     // binary frame if application states get big
     pub base: Vec<u8>,
+    #[serde(default)]
+    pub folded: Option<Key>, // how far base goes
     pub store: Vec<CausalEvent>, // in insertion order
     pub delivered: Vec<String>,
     pub tips: Vec<(String, u64)>,
@@ -475,6 +477,32 @@ impl<S: StateMachine> Node<S> {
         gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_none_or(|h| ev.seq < h))
     }
 
+    /// Void, and its author has voted back in since: the author replaced its own events with a
+    /// snapshot's, so the event's ancestors may exist nowhere.
+    fn gone(&self, ev: &CausalEvent) -> bool {
+        let gaps = self.void.get(&ev.author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_some_and(|h| ev.seq < h))
+    }
+
+    /// Stop waiting for a pending gone event's parents, unless an event here waits for it.
+    fn drop_gone(&mut self, eid: &str, cx: &mut Ctx) {
+        if self.waiting.contains_key(eid) || !self.pending.get(eid).is_some_and(|ev| self.gone(ev)) {
+            return;
+        }
+        let ev = self.pending.remove(eid).unwrap();
+        cx.stats.inc("dropped_void", 1);
+        for p in &ev.parents {
+            let Some(w) = self.waiting.get_mut(p) else { continue };
+            let Some(k) = w.iter().position(|c| c == eid) else { continue };
+            w.remove(k);
+            if w.is_empty() {
+                self.waiting.remove(p);
+                self.requested.remove(p); // its fetch timer finds it gone and stops
+                self.drop_gone(p, cx);
+            }
+        }
+    }
+
     /// Send a peer this node's state to start from. An evicted peer's events are held until it is
     /// back (pin); a new member's are held anyway, since stability waits for every member.
     fn serve(&mut self, j: usize, pin: bool, cx: &mut Ctx) {
@@ -496,6 +524,7 @@ impl<S: StateMachine> Node<S> {
             peers: self.peers.clone(),
             void: self.void.clone(),
             base,
+            folded: self.ledger.folded.clone(),
             store: store.into_iter().map(|(_, e)| e.clone()).collect(),
             delivered,
             tips: self.tips.clone(),
@@ -533,11 +562,18 @@ impl<S: StateMachine> Node<S> {
 
     /// False, changing nothing, if the application can't restore the snapshot's state.
     fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
-        if self.ledger.base.restore(&snap.base).is_err() {
-            cx.stats.inc("bad_snapshots", 1);
-            return false;
+        let mine = self.ledger.folded > snap.folded; // this node has folded further: keep its checkpoint
+        if !mine {
+            if self.ledger.base.restore(&snap.base).is_err() {
+                cx.stats.inc("bad_snapshots", 1);
+                return false;
+            }
+            self.ledger.folded = snap.folded;
         }
         cx.stats.inc("installs", 1);
+        if mine {
+            cx.stats.inc("kept_checkpoint", 1);
+        }
         self.n = snap.peers.len();
         self.peers = snap.peers;
         self.epoch = snap.epoch;
@@ -548,13 +584,16 @@ impl<S: StateMachine> Node<S> {
         self.votes.clear();
         self.stored = 0;
         for ev in snap.store {
-            self.ledger.add(&ev);
-            if self.is_void(&ev) {
-                self.ledger.void(&ev.id);
-            }
             if ev.payload["op"] == "evict" {
                 let k = ev.payload["epoch"].as_u64().unwrap_or(0);
                 self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+            }
+            if mine && Some((ev.height, ev.author, ev.id.clone())) <= self.ledger.folded {
+                continue; // in the checkpoint already, or a voided no-op
+            }
+            self.ledger.add(&ev);
+            if self.is_void(&ev) {
+                self.ledger.void(&ev.id);
             }
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
@@ -751,7 +790,8 @@ impl<S: StateMachine> Node<S> {
     }
 
     // --- housekeeping
-    /// Fold the longest stable canonical prefix; folded events leave the store.
+    /// Fold the longest stable canonical prefix; folded events leave the store. Then drop the
+    /// pending events whose parents may never come (drop_gone).
     pub fn compact(&mut self, cx: &mut Ctx) {
         if self.joining.is_some() {
             return;
@@ -775,6 +815,10 @@ impl<S: StateMachine> Node<S> {
                 k.remove(&eid);
             }
             self.store.remove(&eid);
+        }
+        let ids: Vec<String> = self.pending.keys().cloned().collect();
+        for eid in ids {
+            self.drop_gone(&eid, cx);
         }
     }
 

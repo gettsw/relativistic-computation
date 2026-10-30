@@ -2,7 +2,9 @@
 memory), node 2's writes from the cut-off stretch become no-ops, and it rejoins from a snapshot."""
 import random
 
-from rfsa_sim.core.ledger import BankLedger, apply_entry
+from rfsa_sim.contract import SCENARIOS
+from rfsa_sim.contract import run as run_contract
+from rfsa_sim.core.ledger import BankLedger, Ledger, apply_entry
 from rfsa_sim.core.node import Cluster
 from rfsa_sim.core.transport import Sim, Transport
 
@@ -48,6 +50,23 @@ def test_offline_node_is_evicted_memory_stays_flat_and_it_rejoins():
         if e.id not in voided:
             apply_entry(bal, (0, 0, 0, e.payload["op"], e.payload.get("acct"), e.payload.get("amt", 0)))
     assert a.balances() == bal
+
+
+def test_rejoin_never_takes_a_checkpoint_back_and_peers_stop_fetching_what_it_discarded(monkeypatch):
+    """Contract scenario rejoin-ahead: node 2 is served a snapshot behind its own checkpoint, and
+    its write at the heal hangs on writes it discards when it installs."""
+    folds, fold = [], Ledger.fold
+    monkeypatch.setattr(Ledger, "fold", lambda self, eid: folds.append((id(self), self.live[eid])) or fold(self, eid))
+    out = run_contract(SCENARIOS["rejoin-ahead"])
+    last = {}
+    for ledger, ent in folds:
+        if ent[3] is not None:  # a vote or a voided write changes nothing, whenever it folds
+            assert ent[:3] > last.get(ledger, ()), "a checkpoint went backwards"
+            last[ledger] = ent[:3]
+    assert out["stats"]["kept_checkpoint"] == 1 and out["stats"]["dropped_void"] == 2
+    nodes = out["nodes"]
+    assert all(nd["checkpoint"] == nodes[0]["checkpoint"] and not nd["pending"] for nd in nodes)
+    assert not [r for r in out["log"] if r[1] == "fetch" and r[0] > 1000]  # no fetch loop left
 
 
 def test_without_eviction_memory_grows_while_a_node_is_offline():

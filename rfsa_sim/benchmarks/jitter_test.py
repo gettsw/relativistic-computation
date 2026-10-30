@@ -76,6 +76,7 @@ class Raft:
         self.in_log, self.buf, self.commit, self.gen = set(), [], 0, 0
         self.applied, self.ver, self.on_abort = 0, Counter(), None  # ver: OCC account versions
         self.votes, self.next, self.match, self.inflight = set(), [], [], {}
+        self.ae_seq = 0  # AppendEntries sent; each carries its number, and the reply echoes it
         self.reset_timer()
 
     def send(self, j, m):
@@ -121,8 +122,9 @@ class Raft:
     def send_ae(self, j):
         ni = self.next[j]
         self.inflight[j] = self.sim.t
+        self.ae_seq += 1
         self.send(j, ("AE", self.term, self.i, ni - 1, self.log[ni - 1][0],
-                      self.log[ni:ni + 200], self.commit))
+                      self.log[ni:ni + 200], self.commit, self.ae_seq))
 
     def client_submit(self, op):
         if self.role == "L":
@@ -188,15 +190,15 @@ class Raft:
                 if len(self.votes) > self.n // 2:
                     self.become_leader()
         elif kind == "AE":
-            _, _, ldr, prev, prevt, entries, lc = m
+            _, _, ldr, prev, prevt, entries, lc, seq = m
             if t < self.term:
-                self.send(src, ("AER", self.term, False, len(self.log) - 1))
+                self.send(src, ("AER", self.term, False, len(self.log) - 1, seq))
                 return
             self.role, self.leader = "F", ldr
             self.reset_timer()
             self.flush()
             if prev >= len(self.log) or self.log[prev][0] != prevt:
-                self.send(src, ("AER", self.term, False, min(len(self.log) - 1, prev - 1)))
+                self.send(src, ("AER", self.term, False, min(len(self.log) - 1, prev - 1), seq))
                 return
             idx = prev
             for ent in entries:
@@ -210,7 +212,7 @@ class Raft:
                         self.in_log.add(key(ent[1]))
             self.commit = max(self.commit, min(lc, prev + len(entries)))
             self.apply()
-            self.send(src, ("AER", self.term, True, prev + len(entries)))
+            self.send(src, ("AER", self.term, True, prev + len(entries), seq))
         elif kind == "AER":
             if t < self.term or self.role != "L":
                 return

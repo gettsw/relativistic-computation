@@ -135,7 +135,7 @@ fn golden_contract() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rfsa_sim/contract_golden.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let golden = golden.as_object().unwrap();
-    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "join"] {
+    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "rejoin-ahead", "join"] {
         assert!(golden.contains_key(name), "golden file lacks scenario {name}");
     }
     for (name, g) in golden {

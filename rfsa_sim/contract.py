@@ -67,6 +67,14 @@ SCENARIOS = {
         writes=[[20, 0, _w("deposit", 10)], [150, 0, _w("withdraw_if", 80)], [160, 2, _w("withdraw", 50)],
                 [170, 1, _w("deposit", 5)], [400, 2, _w("withdraw_if", 60)], [700, 1, _w("withdraw_if", 30)],
                 [2000, 2, _w("deposit", 1)], [2010, 0, _w("withdraw_if", 20)]]),
+    # node 2's second frontier to node 0 is lost, so node 0 can't fold what node 2 has. Evicted, node 2
+    # gets node 0's snapshot, behind its own checkpoint, and keeps that checkpoint. Its write at the heal
+    # hangs on its writes from the cut, which it discards on install: peers stop fetching once it's back
+    "rejoin-ahead": dict(
+        n=3, accounts={"acct": 100}, delay=[[0, 5, 5], [5, 0, 5], [10, 30, 0]], drops=[["frontier", 2, 0, 1]],
+        cut=[100, 405, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
+        writes=[[20, 1, _w("deposit", 10)], [200, 2, _w("withdraw_if", 50)], [300, 2, _w("deposit", 3)],
+                [405, 2, _w("withdraw", 5)], [600, 0, _w("withdraw_if", 30)], [700, 2, _w("deposit", 1)]]),
     "join": dict(  # node 3 asks node 0 to join while 1 and 2 write; admitted by vote, starts from a snapshot
         n=3, spares=1, accounts={"acct": 100}, delay=_delay(4, 5, 7), drops=[], cut=None,
         hb=50, rtx=200, fetch_after=10, until=1200,
