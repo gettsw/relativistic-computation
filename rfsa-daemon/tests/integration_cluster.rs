@@ -235,6 +235,30 @@ fn kv_register_races_partitions_and_joins() {
     assert_eq!(ds[0].state()["state"]["y"], "z");
 }
 
+/// --max-unstable: cut off from its only peer nothing becomes final, so after 3 writes the node
+/// refuses more instead of growing; on heal the backlog folds and writes are accepted again.
+#[test]
+fn backlog_cap_refuses_writes_until_final() {
+    let (peers, dirs) = setup("cap", 2);
+    let cap = ["--max-unstable", "3"];
+    let mut ds: Vec<Daemon> = (0..2).map(|i| Daemon::spawn(i, &peers, &dirs[i], &cap)).collect();
+    ds[0].block(&[1]);
+    ds[1].block(&[0]);
+    for _ in 0..3 {
+        ds[0].write("deposit", "a", 1);
+    }
+    let r = ds[0].cmd(json!({"cmd": "write", "payload": {"op": "deposit", "acct": "a", "amt": 1}}));
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("busy")), "{r}");
+    ds[0].block(&[]);
+    ds[1].block(&[]);
+    let t0 = Instant::now();
+    while ds[0].state()["checkpoint"] != json!({"a": 103, "b": 100}) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never folded: {}", ds[0].state());
+        sleep(Duration::from_millis(5));
+    }
+    ds[0].write("deposit", "a", 1);
+}
+
 #[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777

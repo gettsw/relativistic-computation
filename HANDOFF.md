@@ -80,6 +80,7 @@ Environment notes for this Windows machine:
   - `--join` is ignored once `state.json` exists.
 - **No authentication.** Peers trust each other's addresses, and anyone can send a hello.
 - **Weak Raft baseline:** no batching, PreVote or CheckQuorum.
+- **The set of delivered ids grows forever.** A per-author seq watermark would catch late duplicates, but parents and frontier tips are bare hashes checked against this set (`node.rs` on_event, deliver, on_frontier), so forgetting an id needs parents to carry (author, seq): a wire and id change, and a new golden file. `--max-unstable N` (refuse client writes while N events aren't final) bounds the backlog that a stall builds up, not this set.
 - **Applications are compiled in.** The host loop lives in `main.rs`, which picks an application with `--app`. An out-of-tree application would need the host moved into the library.
 - **Snapshot state is a JSON number array** on the wire, about 3.5 bytes per byte. That is fine for the two applications here; use hex or a binary frame once an application's state gets large.
 

@@ -2,7 +2,7 @@
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
 //!               [--app bank] --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10]
-//!               [--socket PATH] [--checkpoint 30000] [--evict MS]
+//!               [--socket PATH] [--checkpoint 30000] [--evict MS] [--max-unstable N]
 //!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --accounts a=100,b=100 ...
 //!
 //! --app picks the replicated application (src/apps, a sm::StateMachine): bank (the default; its
@@ -15,6 +15,9 @@
 //! core/node.py). An evicted node's writes from then on are dropped; it rejoins from a snapshot,
 //! refusing writes until readmitted. With --evict or --join a node also listens for TCP on its peer
 //! address: a snapshot too big for one datagram arrives that way (see net.rs).
+//! --max-unstable: refuse client writes while this node holds N or more events that aren't final
+//! yet (stored or waiting for parents), so a stall (a partition, a silent peer before --evict)
+//! costs refused writes instead of unbounded memory. Peers' events and votes still get in.
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
 //! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
 //!   {"cmd":"write","payload":OP}   -> {"id": ...}; OP is one of the application's operations, e.g.
@@ -56,7 +59,7 @@ use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon (--id N --peers ADDR,ADDR,... | --listen ADDR --join ADDR) --data DIR \
                      ([--app bank] --accounts NAME=AMT,... | --app kv) [--hb MS] [--rtx MS] [--fetch-after MS] \
-                     [--socket PATH] [--checkpoint MS] [--evict MS]";
+                     [--socket PATH] [--checkpoint MS] [--evict MS] [--max-unstable N]";
 
 enum App {
     Bank(Balances),
@@ -75,6 +78,7 @@ struct Config {
     fetch_after: f64,
     checkpoint: f64,
     evict: Option<f64>,
+    max_unstable: Option<usize>,
 }
 
 fn parse_args() -> Result<(Config, App), String> {
@@ -137,6 +141,7 @@ fn parse_args() -> Result<(Config, App), String> {
         fetch_after: ms("fetch-after", 10.0)?,
         checkpoint,
         evict: m.get("evict").map(|v| v.parse().map_err(|_| "bad --evict")).transpose()?,
+        max_unstable: m.get("max-unstable").map(|v| v.parse().map_err(|_| "bad --max-unstable")).transpose()?,
     };
     Ok((cfg, app))
 }
@@ -284,7 +289,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             line = stdin.next_line(), if stdin_open => match line {
                 Ok(Some(l)) => {
                     cx.sim.t = now();
-                    match command(&l, &mut node, &mut cx, &blocked) {
+                    match command(&l, &mut node, &mut cx, &blocked, cfg.max_unstable) {
                         Some(reply) => println!("{reply}"),
                         None => break,
                     }
@@ -293,7 +298,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             },
             Some((l, reply)) = reqs.recv() => {
                 cx.sim.t = now();
-                match command(&l, &mut node, &mut cx, &blocked) {
+                match command(&l, &mut node, &mut cx, &blocked, cfg.max_unstable) {
                     Some(r) => drop(reply.send(r.to_string())), // Err = client already gone
                     None => break,
                 }
@@ -348,6 +353,7 @@ fn command<S: StateMachine>(
     node: &mut Node<S>,
     cx: &mut Ctx,
     blocked: &RefCell<HashSet<String>>,
+    max_unstable: Option<usize>,
 ) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
@@ -355,6 +361,9 @@ fn command<S: StateMachine>(
     Some(match c["cmd"].as_str() {
         Some("write") if node.joining.is_some() => json!({"error": "joining: not admitted yet, try again shortly"}),
         Some("write") if node.out.contains(&node.i) => json!({"error": "evicted: rejoining, try again shortly"}),
+        Some("write") if max_unstable.is_some_and(|m| node.store.len() + node.pending.len() >= m) => {
+            json!({"error": "busy: too many events not final yet (--max-unstable), try again shortly"})
+        }
         Some("write") => match op_payload(&c["payload"], &node.ledger.base) {
             Ok(p) => json!({"id": node.emit(p, cx)}),
             Err(e) => json!({"error": e}),
