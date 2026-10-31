@@ -19,7 +19,8 @@ def test_dag_transport_converges_and_prunes_everything_once_stable():
     work = workload(5, 200, 2000, seed=4)
     healed = run_dag(5, CALM, work, 2000, 3000, seed=4, partition=(500, 1500), fetch_after=150.0)
     lossy = run_dag(5, SCENARIOS["chaos"], work, 2000, 3000, seed=4, fetch_after=150.0)
-    for r in (healed, lossy):
+    severe = run_dag(5, SCENARIOS["severe"], work, 2000, 3000, seed=4, fetch_after=150.0)
+    for r in (healed, lossy, severe):
         assert r["ok"] and r["lost"] == 0
         assert r["unstable_end"] == 0 and r["final"] == 0  # all folded; store, known sets empty
 
@@ -61,3 +62,10 @@ def test_both_systems_stay_correct_under_chaos():
     assert rfsa["ok"] and rfsa["lost"] == 0   # every op on every node, identical balances
     assert raft["ok"]                         # committed log prefixes agree across nodes
     assert rfsa["peak_mem"] < 5 * len(work)   # drains, does not retain the whole history
+
+
+def test_occ_retries_aborts_until_valid():
+    hot = run_raft(5, CALM, workload(5, 300, 1000, seed=5), 1000, 3000, seed=5, occ=True)
+    cold = run_raft(5, CALM, workload(5, 300, 1000, 5, {f"k{i}": 0 for i in range(1000)}), 1000, 3000, seed=5, occ=True)
+    assert hot["ok"] and cold["ok"]  # replicas applied the same log to the same versions
+    assert "aborts=0" not in hot["extra"] and cold["lost"] == 0

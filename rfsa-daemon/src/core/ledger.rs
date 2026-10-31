@@ -1,72 +1,70 @@
-//! Replicated account ledger: checkpoint of the stable prefix plus unstable entries, replayed in
-//! canonical order (height, author, id).
-use std::collections::{BTreeMap, HashMap};
+//! A state machine's checkpoint (every stable operation applied) plus the unstable operations,
+//! replayed on a copy in canonical order (height, author, id) for the tentative state.
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::event::CausalEvent;
+use crate::sm::StateMachine;
 
-/// (height, author, event_id, op, acct, amt); derived Ord is the canonical order (ids are unique).
-pub type Entry = (u64, usize, String, String, String, i64);
+/// (height, author, event_id, op); the first three are the canonical order (ids are unique). op is
+/// None for a membership vote, a voided write, or a payload this application can't parse.
+pub type Entry<O> = (u64, usize, String, Option<O>);
 
-pub type Balances = BTreeMap<String, i64>;
-
-const MAX_AMT: i64 = 1_000_000_000_000;
-
-/// Ingress check for payloads from clients or peers: `apply` panics on an unknown account.
-pub fn valid_payload(p: &Value, accounts: &Balances) -> bool {
-    let op = matches!(p.get("op").and_then(Value::as_str), Some("deposit" | "withdraw" | "withdraw_if"));
-    let acct = p.get("acct").and_then(Value::as_str).is_some_and(|a| accounts.contains_key(a));
-    let amt = p.get("amt").and_then(Value::as_i64).is_some_and(|a| (0..=MAX_AMT).contains(&a));
-    op && acct && amt
-}
-
-fn apply(bal: &mut Balances, (_, _, _, op, acct, amt): &Entry) {
-    let b = bal.get_mut(acct).unwrap_or_else(|| panic!("unknown account {acct:?}"));
-    match op.as_str() {
-        "deposit" => *b += amt,
-        "withdraw" => *b -= amt,
-        "withdraw_if" if *b >= *amt => *b -= amt,
-        _ => {} // rejected withdraw_if
-    }
-}
+/// An entry's place in the canonical order: (height, author, id).
+pub type Key = (u64, usize, String);
 
 #[derive(Serialize, Deserialize)]
-pub struct Ledger {
-    pub base: Balances,
-    pub live: HashMap<String, Entry>,
+#[serde(bound = "")]
+pub struct Ledger<S: StateMachine> {
+    pub base: S,
+    pub live: HashMap<String, Entry<S::Operation>>,
+    #[serde(default)]
+    pub folded: Option<Key>, // the greatest key in the checkpoint
 }
 
-impl Ledger {
-    pub fn new(accounts: Balances) -> Self {
-        Ledger { base: accounts, live: HashMap::new() }
+impl<S: StateMachine> Ledger<S> {
+    pub fn new(base: S) -> Self {
+        Ledger { base, live: HashMap::new(), folded: None }
     }
 
     pub fn add(&mut self, ev: &CausalEvent) {
-        let p = &ev.payload;
-        let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        let amt = p.get("amt").and_then(|v| v.as_i64()).unwrap_or(0);
-        self.live.insert(ev.id.clone(), (ev.height, ev.author, ev.id.clone(), s("op"), s("acct"), amt));
+        let op = (ev.payload["op"] != "evict").then(|| S::Operation::deserialize(&ev.payload).ok()).flatten();
+        self.live.insert(ev.id.clone(), (ev.height, ev.author, ev.id.clone(), op));
+    }
+
+    /// An evicted node's write past its cut: it stays in the order but has no effect.
+    pub fn void(&mut self, eid: &str) {
+        if let Some(e) = self.live.get_mut(eid) {
+            e.3 = None;
+        }
     }
 
     /// Move a stable entry into the checkpoint. Callers fold in canonical order.
     pub fn fold(&mut self, eid: &str) {
         let ent = self.live.remove(eid).expect("fold of unknown entry");
-        apply(&mut self.base, &ent);
+        self.folded = self.folded.take().max(Some((ent.0, ent.1, ent.2.clone())));
+        if let Some(op) = &ent.3 {
+            let _ = self.base.apply(op); // Err: a no-op on every replica
+        }
     }
 
-    pub fn sorted_live(&self) -> Vec<Entry> {
-        let mut v: Vec<Entry> = self.live.values().cloned().collect();
-        v.sort();
+    fn sorted(&self) -> Vec<&Entry<S::Operation>> {
+        let mut v: Vec<_> = self.live.values().collect();
+        v.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         v
     }
 
-    pub fn balances(&self) -> Balances {
-        let mut bal = self.base.clone();
-        for ent in self.sorted_live() {
-            apply(&mut bal, &ent);
+    /// (height, author, id) of each unstable entry, in canonical order.
+    pub fn sorted_live(&self) -> Vec<(u64, usize, String)> {
+        self.sorted().into_iter().map(|e| (e.0, e.1, e.2.clone())).collect()
+    }
+
+    pub fn state(&self) -> S {
+        let mut s = self.base.clone();
+        for op in self.sorted().into_iter().filter_map(|e| e.3.as_ref()) {
+            let _ = s.apply(op);
         }
-        bal
+        s
     }
 }

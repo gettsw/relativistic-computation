@@ -6,8 +6,10 @@ talk again, they swap what they missed and end up with identical data, in about 
 one machine.
 
 The engine is `rfsa-daemon`, written in Rust. Programs talk to it through `rfsa-client`, a small
-Python library. Right now the data it stores is a set of bank-style account balances, which makes
-it easy to check that every computer agrees.
+Python library. What the data is depends on the application plugged into the engine: a bank-style
+ledger of account balances by default, which makes it easy to check that every computer agrees, or
+a key-value register. A new application is one Rust trait (see
+[Plugging in your own application](#plugging-in-your-own-application)).
 
 ---
 
@@ -97,8 +99,8 @@ balance never went negative.
 
 Look at what B told its client in the first step: "yes". After the swap, that withdrawal turned out
 to have no effect. **A quick "yes" means "recorded", not "final".** An answer becomes final once the
-event is filed away (step 5), and the daemon reports both numbers: `balances` (everything seen so
-far) and `checkpoint` (final).
+event is filed away (step 5), and the daemon reports both: `state` (everything seen so far) and
+`checkpoint` (final).
 
 This isn't a bug that better engineering could remove. When an operation depends on the current
 state, like "withdraw only if the money is there", a system can give either an instant answer or a
@@ -202,16 +204,26 @@ other computer had received it yet.
 
 ## Current limitations (v0.1)
 
-- **Final answers need every computer.** If one computer is switched off, events stop becoming
-  final and memory use grows until it comes back.
-- **The list of computers is fixed** when the daemons start. Adding one means restarting all of
-  them.
+- **Final answers need every computer, unless you pass `--evict MS`.** Without it, if one
+  computer is switched off, events stop becoming final and memory use grows until it comes back.
+  With it, the others vote out a computer that has been silent that long, as long as more than
+  half remain, and carry on without it. The price: writes it accepted after the others last
+  heard from it are dropped. It rejoins by copying a full snapshot from a peer (over TCP when
+  it is too big for one UDP packet, so `--evict` also needs the TCP port of each peer address).
+- **Joining is one at a time, and not undone.** A new computer joins a running cluster with
+  `--join` (see the quick start); the others vote it in, one per round, without restarting.
+  A computer that leaves for good stays on everyone's list as voted out: the vote needs a
+  majority of the current members, not of everyone ever listed, so it doesn't block later
+  changes, but nothing removes the entry. If two members disagree about a change in the same
+  round (one votes to add a computer while another votes to remove a silent one), that round
+  stalls and no further membership change happens. Writes and final answers keep working.
 - **No security between computers.** They recognise each other by network address, and nothing is
   encrypted. Use it only on a network you trust.
 - **History is never fully forgotten.** Each computer remembers every event id it has seen, so
   that it can spot duplicates, and that list only grows.
-- **Only account balances.** Deposit, withdraw, and withdraw-if-the-money-is-there are the only
-  operations so far.
+- **Applications are compiled in.** The daemon runs the bank ledger or the key-value register
+  (`--app`); adding one means implementing the trait in `rfsa-daemon/src/apps` and adding it to
+  `--app`, not loading a plugin at run time.
 
 ## Quick start
 
@@ -257,15 +269,56 @@ async def main():
     async with await Client.connect(NODE0) as node0, await Client.connect(NODE1) as node1:
         await node0.write("deposit", "alice", 25)       # accepted by computer 0 right away
         await asyncio.sleep(0.1)                        # give it a moment to reach the others
-        print((await node1.state())["balances"])        # computer 1: {'alice': 125, 'bob': 100}
+        print((await node1.state())["state"])           # computer 1: {'alice': 125, 'bob': 100}
 
 asyncio.run(main())
 ```
+
+**4. Add a fourth computer while the others run.** Give it its own address with `--listen` and
+any running computer's address with `--join`, plus the same `--accounts`:
+
+```bash
+rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --accounts alice=100,bob=100
+```
+
+The others vote it in as computer 3 and send it a copy of their state; it refuses writes until
+then (about one heartbeat). It remembers this in `node3`, so restart it with the same command.
 
 `write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has
 `state()`, `block(peers)` (pretends the network to those computers is cut, handy for experiments),
 and `updates()`, a live feed of new events. Stop a daemon with Ctrl-C; it saves first and picks up
 where it left off next time. Run `rfsa-daemon` with no arguments to see every option.
+
+To run the key-value register instead, start every computer with `--app kv` (and no `--accounts`),
+then send its operations with `write_op`:
+
+```python
+await node0.write_op({"op": "put", "key": "color", "val": "blue"})
+await node0.write_op({"op": "cas", "key": "leader", "expect": None, "val": "node0"})  # only if absent
+```
+
+## Plugging in your own application
+
+The engine orders operations, decides membership and moves snapshots; the application only says
+what an operation does. It implements `StateMachine` from
+[`rfsa-daemon/src/sm.rs`](rfsa-daemon/src/sm.rs):
+
+```rust
+pub trait StateMachine: Clone + Serialize + DeserializeOwned + 'static {
+    type Operation: Clone + Serialize + DeserializeOwned; // a write, as JSON in an event
+    type Error: std::error::Error + From<serde_json::Error>;
+
+    fn apply(&mut self, op: &Self::Operation) -> Result<(), Self::Error>; // deterministic; Err = no-op
+    fn check(&self, op: &Self::Operation) -> Result<(), Self::Error> { Ok(()) } // refuse a client write
+    fn snapshot(&self) -> Result<Vec<u8>, Self::Error> { /* JSON by default */ }
+    fn restore(&mut self, data: &[u8]) -> Result<(), Self::Error> { /* JSON by default */ }
+}
+```
+
+[`src/apps/kv.rs`](rfsa-daemon/src/apps/kv.rs) is a complete example in about 30 lines. `apply`
+must give the same result on every computer: no clocks, randomness or I/O. Operations must not use
+`"op": "evict"`, which is reserved for membership votes. The Python simulator has the same
+interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 
 ## What's in this repository
 

@@ -1,14 +1,15 @@
 //! Reference replica: content-addressed causal DAG, local frontiers, pull-based sync.
 //! Line-for-line port of rfsa_sim/core/node.py; see its docstring for the protocol.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::event::{CausalEvent, HASH};
-use super::ledger::{Balances, Ledger};
+use super::ledger::{Key, Ledger};
 use super::prune::is_stable;
 use crate::scheduler::Sim;
+use crate::sm::StateMachine;
 
 #[derive(Serialize, Deserialize)]
 pub enum Msg {
@@ -18,6 +19,59 @@ pub enum Msg {
     Fetch(String),
     Sync(Vec<String>),
     SyncReply(Vec<CausalEvent>),
+    Snapshot(Box<Snapshot>),
+    Hello(String), // a node asking to join, by address (or a new member waiting for its snapshot)
+}
+
+/// (lo, hi, epoch): an author's seqs lo < s < hi are no-ops; hi is None until it votes back in.
+pub type Gap = (u64, Option<u64>, u64);
+
+/// What an evicted or new node needs to (re)join: a member's whole replicated state.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub epoch: u64,
+    pub out: BTreeSet<usize>,
+    pub peers: Vec<String>,
+    pub void: BTreeMap<usize, Vec<Gap>>,
+    // ponytail: StateMachine::snapshot bytes go out as a JSON number array (~3.5x); hex or a
+    // binary frame if application states get big
+    pub base: Vec<u8>,
+    #[serde(default)]
+    pub folded: Option<Key>, // how far base goes
+    pub store: Vec<CausalEvent>, // in insertion order
+    pub delivered: Vec<String>,
+    pub tips: Vec<(String, u64)>,
+    pub max_h: u64,
+    pub top: BTreeMap<usize, u64>,
+}
+
+pub fn quorum(n: usize) -> usize {
+    n / 2 + 1 // any two quorums share a node
+}
+
+/// Upper bound on node ids, so a peer's id can't make this node grow a table without limit.
+pub const MAX_NODES: usize = 1 << 16;
+
+/// A peer's membership vote: {"op": "evict", "epoch": k, "out": [[node, seq], ...]} plus, to admit
+/// nodes, "add": [address, ...].
+pub fn valid_vote(p: &Value) -> bool {
+    let pair = |x: &Value| x[0].as_u64().is_some_and(|j| j < MAX_NODES as u64) && x[1].is_u64();
+    let add = p.get("add").is_none_or(|a| a.as_array().is_some_and(|a| a.iter().all(Value::is_string)));
+    p["op"] == "evict" && p["epoch"].is_u64() && p["out"].as_array().is_some_and(|o| o.iter().all(pair)) && add
+}
+
+/// A vote's out-set, each evicted node with the highest seq the voter had from it.
+fn vote_out(ev: &CausalEvent) -> BTreeMap<usize, u64> {
+    let pairs = ev.payload["out"].as_array().into_iter().flatten();
+    pairs.filter_map(|x| Some((x[0].as_u64()? as usize, x[1].as_u64()?))).collect()
+}
+
+/// What a vote proposes: the next out-set and the addresses to admit.
+type Change = (BTreeSet<usize>, Vec<String>);
+
+fn vote_change(ev: &CausalEvent) -> Change {
+    let add = ev.payload["add"].as_array().into_iter().flatten();
+    (vote_out(ev).into_keys().collect(), add.filter_map(|a| Some(a.as_str()?.to_string())).collect())
 }
 
 impl Msg {
@@ -29,15 +83,19 @@ impl Msg {
             Msg::Fetch(_) => "fetch",
             Msg::Sync(_) => "sync",
             Msg::SyncReply(_) => "sync_reply",
+            Msg::Snapshot(_) => "snapshot",
+            Msg::Hello(_) => "hello",
         }
     }
 }
 
+/// Timers and deliveries carry the index of the node they run on, which the simulator takes to be
+/// its id (spares are admitted in index order); the daemon runs one node and ignores it.
 pub enum Action {
     Advertise(usize),
     Compact(usize),
     Emit(usize, Value),
-    Deliver { src: usize, dst: usize, msg: Msg },
+    Deliver { src: Option<usize>, dst: usize, msg: Msg }, // src: the sender's id, None before it has one
     Fetch { node: usize, pid: String, target: usize },
     Sync { node: usize, src: usize, tips: Vec<String> },
 }
@@ -54,8 +112,9 @@ impl Action {
 }
 
 /// Transport. An implementation either schedules `Action::Deliver` on `sim` or drops the message.
+/// `src` is the sender's id (None while joining); `from` and `to` are addresses.
 pub trait Net {
-    fn send(&mut self, sim: &mut Sim<Action>, msg: Msg, src: usize, dst: usize, size: usize);
+    fn send(&mut self, sim: &mut Sim<Action>, msg: Msg, src: Option<usize>, from: &str, to: &str, size: usize);
 }
 
 #[derive(Default)]
@@ -82,22 +141,28 @@ pub struct Ctx {
     pub fetch_after: f64,
     pub rtx: f64,
     pub hb: f64,
+    pub t_evict: Option<f64>, // None: never evict
 }
 
 impl Ctx {
-    fn send(&mut self, src: usize, dst: usize, msg: Msg, size: usize) {
-        self.net.send(&mut self.sim, msg, src, dst, size);
+    fn send(&mut self, src: Option<usize>, from: &str, to: &str, msg: Msg, size: usize) {
+        self.net.send(&mut self.sim, msg, src, from, to, size);
     }
 }
 
-pub struct Cluster {
-    pub nodes: Vec<Node>,
+pub struct Cluster<S: StateMachine> {
+    pub nodes: Vec<Node<S>>,
     pub cx: Ctx,
 }
 
-impl Cluster {
-    pub fn new(cx: Ctx, accounts: &Balances) -> Self {
-        let nodes = (0..cx.n).map(|i| Node::new(i, cx.n, accounts.clone())).collect();
+impl<S: StateMachine> Cluster<S> {
+    /// Every node starts from a copy of `sm`. `spares` extra nodes, at indices n.., start outside
+    /// the cluster and ask node 0 to join.
+    pub fn new(cx: Ctx, sm: &S, spares: usize) -> Self {
+        let addr = |i: usize| i.to_string();
+        let peers: Vec<String> = (0..cx.n).map(addr).collect();
+        let mut nodes: Vec<Node<S>> = (0..cx.n).map(|i| Node::new(i, peers.clone(), sm.clone())).collect();
+        nodes.extend((cx.n..cx.n + spares).map(|k| Node::joiner(addr(k), addr(0), sm.clone())));
         Cluster { nodes, cx }
     }
 
@@ -122,9 +187,16 @@ fn never_synced() -> f64 {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Node {
-    pub i: usize,
+#[serde(bound = "")]
+pub struct Node<S: StateMachine> {
+    pub i: usize, // meaningless while joining
     pub n: usize,
+    #[serde(default)] // filled from --peers when loading a pre-join state.json
+    pub peers: Vec<String>, // peers[j]: node j's address
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub joining: Option<String>, // a seed's address, until this new node holds a snapshot
     pub store: HashMap<String, (u64, CausalEvent)>, // id -> (insertion no., event) until stable
     stored: u64,
     pub delivered: HashSet<String>,
@@ -137,14 +209,38 @@ pub struct Node {
     pub max_h: u64,
     seq: u64,
     pub known: Vec<HashSet<String>>, // known[j]: unstable ids j is known to hold
-    pub ledger: Ledger,
+    pub ledger: Ledger<S>,
+    #[serde(default)]
+    top: BTreeMap<usize, u64>, // highest seq delivered from each author
+    #[serde(skip)] // 0 = process start, like last_sync
+    heard: BTreeMap<usize, f64>, // when each peer was last heard from
+    #[serde(default)]
+    pub epoch: u64, // membership changes decided so far
+    #[serde(default)]
+    pub out: BTreeSet<usize>, // evicted nodes
+    #[serde(default)]
+    votes: BTreeMap<u64, BTreeMap<usize, CausalEvent>>, // epoch -> voter -> vote event
+    #[serde(default)]
+    my_vote: Option<BTreeSet<usize>>, // out-set this node voted for in the current epoch
+    #[serde(default)]
+    my_add: Vec<String>, // and the addresses it voted to admit
+    #[serde(default)]
+    pinned: BTreeSet<usize>, // evicted peers sent a snapshot: hold their events until they're back
+    #[serde(skip)]
+    served: BTreeMap<usize, f64>, // when each was last sent one
+    #[serde(default)]
+    void: BTreeMap<usize, Vec<Gap>>,
 }
 
-impl Node {
-    pub fn new(i: usize, n: usize, accounts: Balances) -> Self {
+impl<S: StateMachine> Node<S> {
+    pub fn new(i: usize, peers: Vec<String>, sm: S) -> Self {
+        let n = peers.len();
         Node {
             i,
             n,
+            addr: peers[i].clone(),
+            peers,
+            joining: None,
             store: HashMap::new(),
             stored: 0,
             delivered: HashSet::new(),
@@ -156,8 +252,38 @@ impl Node {
             max_h: 0,
             seq: 0,
             known: vec![HashSet::new(); n],
-            ledger: Ledger::new(accounts),
+            ledger: Ledger::new(sm),
+            top: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            epoch: 0,
+            out: BTreeSet::new(),
+            votes: BTreeMap::new(),
+            my_vote: None,
+            my_add: Vec::new(),
+            pinned: BTreeSet::new(),
+            served: BTreeMap::new(),
+            void: BTreeMap::new(),
         }
+    }
+
+    /// A new node at `addr` that will ask `seed` to let it join.
+    pub fn joiner(addr: String, seed: String, sm: S) -> Self {
+        let mut nd = Node::new(0, vec![String::new()], sm);
+        (nd.n, nd.peers, nd.known, nd.addr, nd.joining) = (0, vec![], vec![], addr, Some(seed));
+        nd
+    }
+
+    /// This node's id as it goes on the wire: None until it has one.
+    fn id(&self) -> Option<usize> {
+        self.joining.is_none().then_some(self.i)
+    }
+
+    fn send(&self, j: usize, msg: Msg, size: usize, cx: &mut Ctx) {
+        cx.send(self.id(), &self.addr, &self.peers[j], msg, size);
+    }
+
+    fn members(&self) -> Vec<usize> {
+        (0..self.n).filter(|j| !self.out.contains(j)).collect()
     }
 
     fn tip_ids(&self) -> Vec<String> {
@@ -186,6 +312,9 @@ impl Node {
 
     /// After loading from disk: fetch timers did not survive, so re-arm one per outstanding fetch.
     pub fn resume(&self, cx: &mut Ctx) {
+        if self.joining.is_some() {
+            return;
+        }
         for pid in self.requested.keys() {
             let target = (self.i + 1) % self.n;
             cx.sim.at(cx.fetch_after, Action::Fetch { node: self.i, pid: pid.clone(), target });
@@ -214,20 +343,298 @@ impl Node {
         cx.stats.parents.push(ev.parents.len());
         self.deliver(ev.clone(), cx);
         for j in (0..self.n).filter(|&j| j != self.i) {
-            cx.send(self.i, j, Msg::Event(ev.clone()), ev.size());
+            self.send(j, Msg::Event(ev.clone()), ev.size(), cx);
         }
         ev.id
     }
 
     pub fn advertise(&mut self, cx: &mut Ctx) {
+        if let Some(seed) = &self.joining {
+            // still joining: ask again until a snapshot arrives
+            cx.send(None, &self.addr, seed, Msg::Hello(self.addr.clone()), self.addr.len() + 8);
+            return;
+        }
         let tips = self.tip_ids();
         for j in (0..self.n).filter(|&j| j != self.i) {
-            cx.send(self.i, j, Msg::Frontier(tips.clone()), HASH * tips.len() + 8);
+            self.send(j, Msg::Frontier(tips.clone()), HASH * tips.len() + 8, cx);
+        }
+        self.check_members(cx);
+    }
+
+    // --- membership
+    /// Vote out peers silent for longer than t_evict, if enough members remain to decide it.
+    fn check_members(&mut self, cx: &mut Ctx) {
+        let Some(t_evict) = cx.t_evict else { return };
+        if self.my_vote.is_some() || self.out.contains(&self.i) {
+            return;
+        }
+        let mut out = self.out.clone();
+        out.extend((0..self.n).filter(|&j| j != self.i && cx.sim.t - self.heard(j) > t_evict));
+        let mem = self.members();
+        if out != self.out && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len()) {
+            self.vote((out, vec![]), cx);
         }
     }
 
+    fn heard(&self, j: usize) -> f64 {
+        self.heard.get(&j).copied().unwrap_or(0.0)
+    }
+
+    fn vote(&mut self, (out, add): Change, cx: &mut Ctx) {
+        let pairs: Vec<Value> = out.iter().map(|&j| json!([j, self.top.get(&j).copied().unwrap_or(0)])).collect();
+        let mut payload = json!({"op": "evict", "epoch": self.epoch, "out": pairs});
+        if !add.is_empty() {
+            payload["add"] = json!(add);
+        }
+        (self.my_vote, self.my_add) = (Some(out), add);
+        self.emit(payload, cx);
+    }
+
+    /// Apply each decided membership change in epoch order; second a peer asking back in, or the
+    /// sponsor's vote to add a node.
+    fn tally(&mut self, cx: &mut Ctx) {
+        loop {
+            let vs = self.votes.get(&self.epoch).cloned().unwrap_or_default();
+            let keys: BTreeMap<usize, Change> = vs.iter().map(|(&v, ev)| (v, vote_change(ev))).collect();
+            let mem = self.members();
+            let won = keys.values().find(|k| {
+                let stay: Vec<&usize> = mem.iter().filter(|j| !k.0.contains(j)).collect();
+                stay.len() >= quorum(mem.len()) && stay.iter().all(|j| keys.get(j) == Some(*k))
+            });
+            if let Some(k) = won.cloned() {
+                self.decide(k, &vs, cx.sim.t);
+                continue;
+            }
+            let back = keys.iter().find(|(v, k)| {
+                let mut rest = self.out.clone();
+                rest.remove(v);
+                self.out.contains(v) && k.0 == rest && k.1.is_empty()
+                    || mem.contains(v) && !k.1.is_empty() && k.0 == self.out
+            });
+            if let Some((_, k)) = back.filter(|_| self.my_vote.is_none() && !self.out.contains(&self.i)) {
+                self.vote(k.clone(), cx);
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn decide(&mut self, (out, add): Change, vs: &BTreeMap<usize, CausalEvent>, t: f64) {
+        let stay: Vec<usize> = self.members().into_iter().filter(|v| !out.contains(v)).collect();
+        for &j in out.difference(&self.out) {
+            // only what every voter had seen from j still counts
+            let cut = stay.iter().map(|v| vote_out(&vs[v])[&j]).min().unwrap();
+            self.void.entry(j).or_default().push((cut, None, self.epoch));
+            let ids: Vec<String> = (self.ledger.live.iter())
+                .filter(|(eid, e)| e.1 == j && self.store[*eid].1.seq > cut)
+                .map(|(eid, _)| eid.clone())
+                .collect();
+            for eid in ids {
+                self.ledger.void(&eid);
+            }
+        }
+        for a in add {
+            // the same order everywhere, so the same id everywhere
+            if !self.peers.contains(&a) {
+                self.peers.push(a);
+                self.heard.insert(self.n, t); // silent from now on counts toward eviction
+                self.n += 1;
+                self.known.push(HashSet::new());
+            }
+        }
+        self.votes.remove(&self.epoch);
+        self.out = out;
+        self.epoch += 1;
+        self.my_vote = None;
+        self.my_add.clear();
+        self.pinned.clear();
+    }
+
+    /// A node asking to join (or a new member still waiting for its snapshot).
+    fn on_hello(&mut self, addr: String, cx: &mut Ctx) {
+        if self.joining.is_some() || self.out.contains(&self.i) {
+            return;
+        }
+        if let Some(j) = self.peers.iter().position(|p| *p == addr) {
+            // admitted: send it the state to start from
+            if !self.out.contains(&j) && cx.sim.t - self.served.get(&j).copied().unwrap_or(-1e9) >= cx.rtx {
+                self.serve(j, false, cx);
+            }
+            return;
+        }
+        let sponsor = self.members()[0];
+        if sponsor != self.i {
+            let size = addr.len() + 8;
+            self.send(sponsor, Msg::Hello(addr), size, cx);
+        } else if self.my_vote.is_none() {
+            // busy with another change this epoch: the newcomer asks again
+            self.vote((self.out.clone(), vec![addr]), cx);
+        }
+    }
+
+    fn is_void(&self, ev: &CausalEvent) -> bool {
+        let gaps = self.void.get(&ev.author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_none_or(|h| ev.seq < h))
+    }
+
+    /// Void, and its author has voted back in since: the author replaced its own events with a
+    /// snapshot's, so the event's ancestors may exist nowhere.
+    fn gone(&self, ev: &CausalEvent) -> bool {
+        let gaps = self.void.get(&ev.author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_some_and(|h| ev.seq < h))
+    }
+
+    /// Stop waiting for a pending gone event's parents, unless an event here waits for it.
+    fn drop_gone(&mut self, eid: &str, cx: &mut Ctx) {
+        if self.waiting.contains_key(eid) || !self.pending.get(eid).is_some_and(|ev| self.gone(ev)) {
+            return;
+        }
+        let ev = self.pending.remove(eid).unwrap();
+        cx.stats.inc("dropped_void", 1);
+        for p in &ev.parents {
+            let Some(w) = self.waiting.get_mut(p) else { continue };
+            let Some(k) = w.iter().position(|c| c == eid) else { continue };
+            w.remove(k);
+            if w.is_empty() {
+                self.waiting.remove(p);
+                self.requested.remove(p); // its fetch timer finds it gone and stops
+                self.drop_gone(p, cx);
+            }
+        }
+    }
+
+    /// Send a peer this node's state to start from. An evicted peer's events are held until it is
+    /// back (pin); a new member's are held anyway, since stability waits for every member.
+    fn serve(&mut self, j: usize, pin: bool, cx: &mut Ctx) {
+        let Ok(base) = self.ledger.base.snapshot() else {
+            return cx.stats.inc("snapshot_errors", 1); // the peer asks again
+        };
+        self.served.insert(j, cx.sim.t);
+        if pin {
+            self.pinned.insert(j);
+        }
+        cx.stats.inc("snapshots", 1);
+        let mut store: Vec<&(u64, CausalEvent)> = self.store.values().collect();
+        store.sort_by_key(|(no, _)| *no);
+        let mut delivered: Vec<String> = self.delivered.iter().cloned().collect();
+        delivered.sort();
+        let snap = Snapshot {
+            epoch: self.epoch,
+            out: self.out.clone(),
+            peers: self.peers.clone(),
+            void: self.void.clone(),
+            base,
+            folded: self.ledger.folded.clone(),
+            store: store.into_iter().map(|(_, e)| e.clone()).collect(),
+            delivered,
+            tips: self.tips.clone(),
+            max_h: self.max_h,
+            top: self.top.clone(),
+        };
+        let size = snap.store.iter().map(CausalEvent::size).sum::<usize>()
+            + HASH * snap.delivered.len()
+            + self.ledger.base.wire_size()
+            + 8;
+        self.send(j, Msg::Snapshot(Box::new(snap)), size, cx);
+    }
+
+    /// Joining: start from a member's state. Evicted: replace local state with a member's, then
+    /// vote this node back in.
+    fn on_snapshot(&mut self, snap: Snapshot, cx: &mut Ctx) {
+        if self.joining.is_some() {
+            if let Some(i) = snap.peers.iter().position(|p| *p == self.addr) {
+                if self.install(snap, cx) {
+                    (self.i, self.joining) = (i, None);
+                }
+            }
+            return;
+        }
+        if !snap.out.contains(&self.i)
+            || snap.epoch < self.epoch
+            || (self.out.contains(&self.i) && self.my_vote.is_some())
+            || !self.install(snap, cx)
+        {
+            return;
+        }
+        let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
+        self.vote((back, vec![]), cx);
+    }
+
+    /// False, changing nothing, if the application can't restore the snapshot's state.
+    fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
+        let mine = self.ledger.folded > snap.folded; // this node has folded further: keep its checkpoint
+        if !mine {
+            if self.ledger.base.restore(&snap.base).is_err() {
+                cx.stats.inc("bad_snapshots", 1);
+                return false;
+            }
+            self.ledger.folded = snap.folded;
+        }
+        cx.stats.inc("installs", 1);
+        if mine {
+            cx.stats.inc("kept_checkpoint", 1);
+        }
+        self.n = snap.peers.len();
+        self.peers = snap.peers;
+        self.epoch = snap.epoch;
+        self.out = snap.out;
+        self.void = snap.void;
+        self.ledger.live.clear();
+        self.store.clear();
+        self.votes.clear();
+        self.stored = 0;
+        for ev in snap.store {
+            if ev.payload["op"] == "evict" {
+                let k = ev.payload["epoch"].as_u64().unwrap_or(0);
+                self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+            }
+            if mine && Some((ev.height, ev.author, ev.id.clone())) <= self.ledger.folded {
+                continue; // in the checkpoint already, or a voided no-op
+            }
+            self.ledger.add(&ev);
+            if self.is_void(&ev) {
+                self.ledger.void(&ev.id);
+            }
+            self.stored += 1;
+            self.store.insert(ev.id.clone(), (self.stored, ev));
+        }
+        self.delivered = snap.delivered.into_iter().collect();
+        self.tips = snap.tips;
+        self.max_h = snap.max_h;
+        self.top = snap.top;
+        self.pending.clear();
+        self.waiting.clear();
+        self.requested.clear();
+        self.known = vec![HashSet::new(); self.n];
+        self.my_vote = None;
+        self.my_add.clear();
+        self.pinned.clear();
+        self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
+        true
+    }
+
     // --- receiving
-    pub fn on_msg(&mut self, src: usize, msg: Msg, cx: &mut Ctx) {
+    /// `src`: the sender's id as it knows it, None if it has none yet. One this node hasn't
+    /// admitted yet (an id past n) is treated like a stranger: only hello is accepted.
+    pub fn on_msg(&mut self, src: Option<usize>, msg: Msg, cx: &mut Ctx) {
+        if self.joining.is_some() {
+            if let Msg::Snapshot(snap) = msg {
+                self.on_snapshot(*snap, cx); // joining: wait for the snapshot
+            }
+            return;
+        }
+        let Some(src) = src.filter(|&s| s < self.n) else {
+            if let Msg::Hello(addr) = msg {
+                self.on_hello(addr, cx);
+            }
+            return;
+        };
+        self.heard.insert(src, cx.sim.t);
+        let asked_back = self.votes.get(&self.epoch).is_some_and(|v| v.contains_key(&src));
+        let since = cx.sim.t - self.served.get(&src).copied().unwrap_or(-1e9);
+        if self.out.contains(&src) && !asked_back && since >= cx.rtx {
+            self.serve(src, true, cx); // evicted and not yet asking back in
+        }
         match msg {
             Msg::Event(ev) => self.on_event(ev, src, "event", cx),
             Msg::FetchReply(ev) => self.on_event(ev, src, "fetch_reply", cx),
@@ -239,6 +646,8 @@ impl Node {
                     self.on_event(ev, src, "sync_reply", cx);
                 }
             }
+            Msg::Snapshot(snap) => self.on_snapshot(*snap, cx),
+            Msg::Hello(addr) => self.on_hello(addr, cx),
         }
     }
 
@@ -275,7 +684,7 @@ impl Node {
         let Some(a) = self.requested.get_mut(&pid) else { return }; // arrived meanwhile
         *a += 1;
         cx.stats.inc("fetch_requests", 1);
-        cx.send(self.i, target, Msg::Fetch(pid.clone()), HASH + 8);
+        self.send(target, Msg::Fetch(pid.clone()), HASH + 8, cx);
         let mut nxt = (target + 1) % self.n;
         if nxt == self.i {
             nxt = (nxt + 1) % self.n;
@@ -285,7 +694,7 @@ impl Node {
 
     fn on_fetch(&mut self, pid: &str, src: usize, cx: &mut Ctx) {
         match self.store.get(pid) {
-            Some((_, ev)) => cx.send(self.i, src, Msg::FetchReply(ev.clone()), ev.size()),
+            Some((_, ev)) => self.send(src, Msg::FetchReply(ev.clone()), ev.size(), cx),
             None => cx.stats.inc("fetch_miss", 1),
         }
     }
@@ -314,7 +723,7 @@ impl Node {
         cx.stats.inc("syncs", 1);
         let mine = self.tip_ids();
         let size = HASH * mine.len() + 8;
-        cx.send(self.i, src, Msg::Sync(mine), size);
+        self.send(src, Msg::Sync(mine), size, cx);
     }
 
     /// Reply with every stored event outside the closure of the requester's tips, by height.
@@ -336,18 +745,37 @@ impl Node {
         cx.stats.inc("sync_events", batch.len() as u64);
         if !batch.is_empty() {
             let size = batch.iter().map(CausalEvent::size).sum();
-            cx.send(self.i, src, Msg::SyncReply(batch), size);
+            self.send(src, Msg::SyncReply(batch), size, cx);
         }
     }
 
     fn deliver(&mut self, ev: CausalEvent, cx: &mut Ctx) {
         let mut work = vec![ev];
         while let Some(ev) = work.pop() {
+            if ev.author >= self.n {
+                // a newcomer's: the votes admitting it are ancestors, delivered in this batch but
+                // not yet tallied
+                self.tally(cx);
+            }
             self.delivered.insert(ev.id.clone());
             self.tips.retain(|(id, _)| !ev.parents.contains(id));
             self.tips.push((ev.id.clone(), ev.height));
             self.max_h = self.max_h.max(ev.height);
+            let top = self.top.entry(ev.author).or_default();
+            *top = (*top).max(ev.seq);
             self.ledger.add(&ev);
+            if ev.payload["op"] == "evict" {
+                let k = ev.payload["epoch"].as_u64().unwrap_or(0);
+                self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+                for g in self.void.get_mut(&ev.author).into_iter().flatten() {
+                    if g.1.is_none() && k > g.2 {
+                        g.1 = Some(ev.seq); // its first vote after eviction: back in
+                    }
+                }
+            }
+            if self.is_void(&ev) {
+                self.ledger.void(&ev.id);
+            }
             (cx.hook)(self.i, &ev);
             for c in self.waiting.remove(&ev.id).unwrap_or_default() {
                 let ready = self.pending.get(&c).is_some_and(|ch| ch.parents.iter().all(|q| self.delivered.contains(q)));
@@ -358,13 +786,27 @@ impl Node {
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
         }
+        self.tally(cx);
     }
 
     // --- housekeeping
-    /// Fold the longest stable canonical prefix; folded events leave the store.
+    /// Fold the longest stable canonical prefix; folded events leave the store. Then drop the
+    /// pending events whose parents may never come (drop_gone).
     pub fn compact(&mut self, cx: &mut Ctx) {
-        for (h, _, eid, ..) in self.ledger.sorted_live() {
-            if !is_stable(&eid, &self.known, self.i) {
+        if self.joining.is_some() {
+            return;
+        }
+        let mut out = match &self.my_vote {
+            None => self.out.clone(),
+            Some(v) => self.out.intersection(v).copied().collect(),
+        };
+        out.retain(|j| !self.pinned.contains(j));
+        let pending: Vec<BTreeMap<usize, u64>> =
+            self.votes.get(&self.epoch).map(|vs| vs.values().map(vote_out).collect()).unwrap_or_default();
+        for (h, author, eid) in self.ledger.sorted_live() {
+            let seq = self.store[&eid].1.seq;
+            // a pending vote that hasn't seen this event may still make it void
+            if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
                 break;
             }
             self.ledger.fold(&eid);
@@ -374,9 +816,14 @@ impl Node {
             }
             self.store.remove(&eid);
         }
+        let ids: Vec<String> = self.pending.keys().cloned().collect();
+        for eid in ids {
+            self.drop_gone(&eid, cx);
+        }
     }
 
-    pub fn balances(&self) -> Balances {
-        self.ledger.balances()
+    /// The tentative state: the checkpoint plus every unstable operation, in canonical order.
+    pub fn state(&self) -> S {
+        self.ledger.state()
     }
 }

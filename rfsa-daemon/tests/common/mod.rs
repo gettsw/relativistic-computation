@@ -18,10 +18,15 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn spawn(id: usize, peers: &str, data: &Path, extra: &[&str]) -> Self {
+        Self::spawn_args(&[&["--id", &id.to_string(), "--peers", peers], extra].concat(), data)
+    }
+
+    /// A node with `args` (e.g. --listen ADDR --join ADDR) and the shared accounts and timings.
+    pub fn spawn_args(args: &[&str], data: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
-            .args(["--id", &id.to_string(), "--peers", peers, "--data", data.to_str().unwrap()])
+            .args(["--data", data.to_str().unwrap()])
             .args(["--accounts", "a=100,b=100", "--hb", "50", "--rtx", "200", "--fetch-after", "10"])
-            .args(extra)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -64,12 +69,12 @@ impl Drop for Daemon {
 }
 
 /// Polls (every ms) until every daemon has delivered `writes` events with identical tips and
-/// balances; returns how long that took.
+/// state; returns how long that took.
 pub fn converge(ds: &mut [Daemon], writes: usize, within: Duration) -> Duration {
     let t0 = Instant::now();
     loop {
         let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
-        if s.iter().all(|x| x["delivered"] == writes && x["balances"] == s[0]["balances"] && x["tips"] == s[0]["tips"]) {
+        if s.iter().all(|x| x["delivered"] == writes && x["state"] == s[0]["state"] && x["tips"] == s[0]["tips"]) {
             return t0.elapsed();
         }
         assert!(t0.elapsed() < within, "no convergence within {within:?}: {s:#?}");

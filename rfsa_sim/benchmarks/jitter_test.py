@@ -1,6 +1,11 @@
 """Jitter test: RFSA causal-merge ledger vs a simplified Raft, same workload, same chaos.
 
     python -m rfsa_sim.benchmarks.jitter_test --nodes 5 20 --scenarios calm chaos
+    python -m rfsa_sim.benchmarks.jitter_test --nodes 20 --scenarios calm chaos severe \\
+        --systems raft dag --markdown
+
+Systems: raft; rfsa = the vector-clock ledger (microkernel_sim); dag = the v0.2 replica the
+daemon runs (core/node.py, via dag_transport.run_dag). Exits 1 if any run ended inconsistent.
 
 Times are simulated milliseconds. Both systems see identical client arrivals (Poisson, each op
 at a uniformly random node) and statistically identical networks (base delay + exponential
@@ -17,12 +22,19 @@ committed Raft op in ordering terms.
 Raft here: leader election, log replication, majority commit, client forwarding + retry,
 no snapshots, no PreVote/CheckQuorum, no batching beyond one AppendEntries per follower in
 flight. RFSA: LedgerNode + heartbeat noops + ack-driven retransmit.
+
+OCC (--systems occ): optimistic concurrency over the same Raft log. A client reads its account's
+version from its local replica (possibly stale), and the op carries that version. Every replica
+applies the committed log in order; an op whose version is no longer current aborts, and when
+the client's own replica applies the abort the client re-reads and resubmits (up to 20 aborts,
+then it gives up and the op counts as lost). Durable = the first attempt that commits valid.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import random
+import sys
 import time
 from collections import Counter
 
@@ -62,7 +74,9 @@ class Raft:
         self.term, self.voted, self.role, self.leader = 0, None, "F", None
         self.log = [(0, None)]  # index 0 is a sentinel
         self.in_log, self.buf, self.commit, self.gen = set(), [], 0, 0
+        self.applied, self.ver, self.on_abort = 0, Counter(), None  # ver: OCC account versions
         self.votes, self.next, self.match, self.inflight = set(), [], [], {}
+        self.ae_seq = 0  # AppendEntries sent; each carries its number, and the reply echoes it
         self.reset_timer()
 
     def send(self, j, m):
@@ -108,14 +122,15 @@ class Raft:
     def send_ae(self, j):
         ni = self.next[j]
         self.inflight[j] = self.sim.t
+        self.ae_seq += 1
         self.send(j, ("AE", self.term, self.i, ni - 1, self.log[ni - 1][0],
-                      self.log[ni:ni + 200], self.commit))
+                      self.log[ni:ni + 200], self.commit, self.ae_seq))
 
     def client_submit(self, op):
         if self.role == "L":
-            if op["id"] not in self.in_log:
+            if key(op) not in self.in_log:
                 self.log.append((self.term, op))
-                self.in_log.add(op["id"])
+                self.in_log.add(key(op))
                 for j in range(self.n):
                     if j != self.i and j not in self.inflight:
                         self.send_ae(j)
@@ -132,12 +147,25 @@ class Raft:
     def advance(self):
         for N in range(len(self.log) - 1, self.commit, -1):
             if self.log[N][0] == self.term and 1 + sum(m >= N for m in self.match) > self.n // 2:
-                for k in range(self.commit + 1, N + 1):
-                    op = self.log[k][1]
-                    if op is not None:
-                        self.stats["commit"].setdefault(op["id"], self.sim.t)
                 self.commit = N
+                self.apply()
                 return
+
+    def apply(self):
+        """Apply the newly committed entries in log order. The leader gets here first, so the
+        earliest time recorded for an op is its commit time."""
+        while self.applied < self.commit:
+            self.applied += 1
+            op = self.log[self.applied][1]
+            if op is None:
+                continue
+            if "ver" in op:  # OCC: valid only if nothing wrote the account since the read
+                if op["ver"] != self.ver[op["acct"]]:
+                    if self.i == op["at"] and op["id"] not in self.stats["commit"]:
+                        self.on_abort(op)
+                    continue
+                self.ver[op["acct"]] += 1
+            self.stats["commit"].setdefault(op["id"], self.sim.t)
 
     def on_msg(self, src, m):
         kind = m[0]
@@ -162,28 +190,29 @@ class Raft:
                 if len(self.votes) > self.n // 2:
                     self.become_leader()
         elif kind == "AE":
-            _, _, ldr, prev, prevt, entries, lc = m
+            _, _, ldr, prev, prevt, entries, lc, seq = m
             if t < self.term:
-                self.send(src, ("AER", self.term, False, len(self.log) - 1))
+                self.send(src, ("AER", self.term, False, len(self.log) - 1, seq))
                 return
             self.role, self.leader = "F", ldr
             self.reset_timer()
             self.flush()
             if prev >= len(self.log) or self.log[prev][0] != prevt:
-                self.send(src, ("AER", self.term, False, min(len(self.log) - 1, prev - 1)))
+                self.send(src, ("AER", self.term, False, min(len(self.log) - 1, prev - 1), seq))
                 return
             idx = prev
             for ent in entries:
                 idx += 1
                 if idx < len(self.log) and self.log[idx][0] != ent[0]:
                     del self.log[idx:]
-                    self.in_log = {e[1]["id"] for e in self.log if e[1]}
+                    self.in_log = {key(e[1]) for e in self.log if e[1]}
                 if idx >= len(self.log):
                     self.log.append(ent)
                     if ent[1]:
-                        self.in_log.add(ent[1]["id"])
+                        self.in_log.add(key(ent[1]))
             self.commit = max(self.commit, min(lc, prev + len(entries)))
-            self.send(src, ("AER", self.term, True, prev + len(entries)))
+            self.apply()
+            self.send(src, ("AER", self.term, True, prev + len(entries), seq))
         elif kind == "AER":
             if t < self.term or self.role != "L":
                 return
@@ -200,12 +229,18 @@ class Raft:
                 self.send_ae(src)
 
 
+def key(op):
+    return op["id"], op.get("try", 0)
+
+
 def halves(n):
     return lambda a, b: (a < n // 2) != (b < n // 2)
 
 
-def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=None, partition=None):
-    """partition=(t0, t1) ms after load start: split the cluster in two halves."""
+def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=None, partition=None,
+             occ=False, max_aborts=20):
+    """partition=(t0, t1) ms after load start: split the cluster in two halves.
+    occ: optimistic concurrency over the log (module docstring)."""
     sim, rng = Sim(), random.Random(seed + 1)
     net = Transport(sim, rng, **CALM, regions=regions)
     if partition:
@@ -214,9 +249,21 @@ def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=
     stats = dict(elections=0, commit={})
     nodes = []
     nodes.extend(Raft(i, n, sim, net, random.Random(seed * 100 + i), nodes, stats) for i in range(n))
-    submit = {}
+    submit, aborts = {}, Counter()
+
+    def on_abort(op):
+        if op.get("try", 0) != aborts[op["id"]]:
+            return  # a stale copy of an earlier attempt (a timeout retry): already resubmitted
+        aborts[op["id"]] += 1
+        if aborts[op["id"]] <= max_aborts:
+            client(dict(op, ver=nodes[op["at"]].ver[op["acct"]], **{"try": op.get("try", 0) + 1}), op["at"])
+
+    for x in nodes:
+        x.on_abort = on_abort
 
     def client(op, i, attempt=0):
+        if occ and "ver" not in op:  # speculative read of the local replica
+            op = dict(op, at=i, ver=nodes[i].ver[op["acct"]])
         nodes[i].client_submit(op)
         if attempt < retries:  # client retries an unacked op on a random node
             sim.at(1000.0, lambda: op["id"] in stats["commit"] or client(op, rng.randrange(n), attempt + 1))
@@ -242,10 +289,12 @@ def run_raft(n, scen, work, duration, heal, seed, warm=WARM, retries=3, regions=
     lat = [t - submit[k] for k, t in stats["commit"].items()]
     ref = max(nodes, key=lambda x: x.commit)
     consistent = all(x.log[:x.commit + 1] == ref.log[:x.commit + 1] for x in nodes)
-    return dict(system="raft", durable_per_s=done / duration * 1000, lat=lat, lost=len(work) - len(lat),
+    consistent &= all(x.ver == ref.ver for x in nodes if x.applied == ref.applied)
+    extra = f" aborts={sum(aborts.values())} gave_up={sum(v > max_aborts for v in aborts.values())}" if occ else ""
+    return dict(system="occ" if occ else "raft", durable_per_s=done / duration * 1000, lat=lat, lost=len(work) - len(lat),
                 peak_mem=mem[0], final_mem=max(len(x.log) + len(x.buf) for x in nodes),
                 msgs=net.sent, extra=f"elections={stats['elections']} "
-                f"leaderless={100 * leaderless[0] / samples[0]:.0f}%", ok=consistent,
+                f"leaderless={100 * leaderless[0] / samples[0]:.0f}%{extra}", ok=consistent,
                 elections=stats["elections"], warm=warm, _net=net, _durable_t=dict(stats["commit"]),
                 _submit=submit)
 
@@ -465,24 +514,66 @@ def main():
     ap.add_argument("--duration", type=float, default=5000, help="ms of load")
     ap.add_argument("--heal", type=float, default=3000, help="ms of calm network afterwards")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--keys", type=int, help="accounts written (default: alice and bob, i.e. hot keys)")
+    ap.add_argument("--systems", nargs="+", default=["raft", "rfsa"], choices=["raft", "occ", "rfsa", "dag"])
+    ap.add_argument("--markdown", action="store_true", help="print a Markdown table instead")
+    ap.add_argument("--gate", action="store_true", help="also exit 1 if a dag run lost a write, or its "
+                    "p99 is not below Raft's under chaos or severe")
     ap.add_argument("--json", help="write raw results here")
     a = ap.parse_args()
-    results = []
-    print(f"{'nodes':>5} {'scenario':8} {'system':5} {'durable/s':>9} {'p50ms':>7} {'p99ms':>7} "
-          f"{'lost':>5} {'peakmem':>7} {'finalmem':>8} {'msgs':>8} {'converged':>9}  notes")
+    from .dag_transport import run_dag  # it imports this module
+    accts = {f"k{i}": 1000 for i in range(a.keys)} if a.keys else ACCOUNTS
+    runs = dict(raft=run_raft, occ=lambda *x: run_raft(*x, occ=True),
+                rfsa=lambda *x: run_rfsa(*x, accounts=accts),
+                dag=lambda *x: dag_row(run_dag(*x, fetch_after=150.0, accounts=accts)))
+    cols = ["nodes", "scenario", "system", "durable/s", "p50ms", "p95ms", "p99ms", "lost", "peakmem",
+            "finalmem", "msgs", "converged", "notes"]
+    if a.markdown:
+        print("| " + " | ".join(cols) + " |\n|" +"---:|---|---|" + "---:|" * 8 + "---|---|")
+    else:
+        print(" ".join(f"{c:>9}" for c in cols[:-1]) + "  notes")
+    results, fails = [], []
     for n in a.nodes:
         for name in a.scenarios:
-            work = workload(n, a.rate, a.duration, a.seed)
-            for run in (run_raft, run_rfsa):
-                r = run(n, SCENARIOS[name], work, a.duration, a.heal, a.seed)
+            work = workload(n, a.rate, a.duration, a.seed, accts)
+            for system in a.systems:
+                r = runs[system](n, SCENARIOS[name], work, a.duration, a.heal, a.seed)
                 results.append(dict(nodes=n, scenario=name, **r))
-                print(f"{n:>5} {name:8} {r['system']:5} {r['durable_per_s']:>9.0f} {pct(r['lat'], 50)} "
-                      f"{pct(r['lat'], 99)} {r['lost']:>5} {r['peak_mem']:>7} {r['final_mem']:>8} "
-                      f"{r['msgs']:>8} {str(r['ok']):>9}  {r['extra']}", flush=True)
+                row = [n, name, r["system"], f"{r['durable_per_s']:.0f}", *(pct(r["lat"], q).strip() for q in (50, 95, 99)),
+                       r["lost"], r["peak_mem"], r["final_mem"], r["msgs"], r["ok"]]
+                if a.markdown:
+                    print("| " + " | ".join(map(str, row + [r["extra"]])) + " |", flush=True)
+                else:
+                    print(" ".join(f"{x!s:>9}" for x in row) + "  " + r["extra"], flush=True)
+                if not r["ok"]:
+                    fails.append(f"{n} nodes {name} {r['system']}: replicas inconsistent")
+                if a.gate and system == "dag" and r["lost"]:
+                    fails.append(f"{n} nodes {name} dag: {r['lost']} writes never became durable")
+            by = {r["system"]: r for r in results if r["nodes"] == n and r["scenario"] == name}
+            if a.gate and name != "calm" and {"raft", "dag"} <= by.keys():
+                p_dag, p_raft = (np.percentile(by[s]["lat"], 99) for s in ("dag", "raft"))
+                if not p_dag < p_raft:
+                    fails.append(f"{n} nodes {name}: dag p99 {p_dag:.0f} ms not below raft {p_raft:.0f} ms")
     if a.json:
         with open(a.json, "w") as f:
-            json.dump([{k: v for k, v in r.items() if k != "lat" and not k.startswith("_")} for r in results], f, indent=1)
+            json.dump([{k: v for k, v in r.items() if keep(k, v)} for r in results], f, indent=1)
+    for msg in fails:
+        print("FAIL", msg, file=sys.stderr)
+    return 1 if fails else 0
+
+
+def keep(k, v):
+    """Fields worth saving: not latencies, internals, or other per-event samples (megabytes)."""
+    return k != "lat" and not k.startswith("_") and not (isinstance(v, list) and len(v) > 1000)
+
+
+def dag_row(r):
+    """run_dag's result in this table's columns. Memory = stored + pending events, unstable ledger
+    entries and frontier bookkeeping per node, as for rfsa (delivered-id set excluded)."""
+    return dict(r, peak_mem=int(r["peak"]["total"]), final_mem=r["final"],
+                extra=f"peak KB/node={r['peak']['bytes'] / 1024:.0f} syncs={r['syncs']} "
+                f"fetches={r['fetch_requests']}")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
