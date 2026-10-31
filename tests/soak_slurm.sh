@@ -11,5 +11,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --output=soak_%j.log
-module load python/3.11.10 && unset PYTHONHOME
-exec python3 tests/soak.py --slurm --hours "${1:-72}" --rate 50 --daemon "$PWD/rfsa-daemon" --out "soak_$SLURM_JOB_ID.jsonl"
+module load python/3.11.10 2>/dev/null && unset PYTHONHOME
+PY=$(command -v python3.11 || command -v python3)  # the harness runs on 3.9 too
+echo "rfsa-soak: $("$PY" --version) at $PY, nodes $SLURM_JOB_NODELIST"
+exec "$PY" tests/soak.py --slurm --hours "${1:-72}" --rate 50 --daemon "$PWD/rfsa-daemon" --out "soak_$SLURM_JOB_ID.jsonl"

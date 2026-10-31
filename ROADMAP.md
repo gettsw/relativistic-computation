@@ -288,6 +288,14 @@ since the last `state.json`. Fold markers in the event log fix it, with a daemon
   before the last writes folded). It now waits for every notice; section 15's numbers are
   re-measured.
 
+**First smoke run on JARVIS** (3 CPU nodes, 30 minutes): ssh between nodes, the tunnels to each
+daemon, the static binary, partitions and a replacement across nodes all worked, and every check of
+agreement passed. It found two harness bugs, now fixed: the job ran Python 3.9 (the module didn't
+load), where a lock made before the event loop starts breaks on first contention, which silently
+killed the load and checkpoint-watching tasks; and through `ssh -L` a reconnect succeeded before the restarted
+daemon listened. A harness task that dies is now a failed check, and the job script prefers
+`python3.11`.
+
 **Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines, with
 `--retire` well above the longest fault (the harness holds faults up to 90 s). Over WireGuard with
 root, or on a SLURM cluster's CPU nodes without it (`sbatch -N 3 tests/soak_slurm.sh 72`, then

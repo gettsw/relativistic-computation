@@ -72,7 +72,7 @@ class Host:
         self.proc = self.tunnel = None
         self.args, self.killed = [], None  # how the daemon was last started; when it was last killed
         self.client, self.lport = None, None
-        self.lock = asyncio.Lock()  # one request in flight per connection
+        self.lock = None  # one request in flight per connection; made in the loop (Python 3.9 binds it)
         self.path = None
         self.log = open(os.path.join(tmp, f"host{k}.log"), "a")
 
@@ -123,19 +123,26 @@ class Host:
         for _ in range(200):
             try:
                 self.client = await Client.connect(path)
+                # through ssh -L the local connect succeeds before the daemon listens: ask it something
+                await asyncio.wait_for(self.client.state(), 2)
                 return
-            except OSError:
+            except (OSError, asyncio.TimeoutError):
+                if self.client:
+                    await self.client.close()
+                    self.client = None
                 await asyncio.sleep(0.05)
-        raise RuntimeError(f"{self.addr}: no daemon socket")
+        raise ConnectionError(f"{self.addr}: no daemon socket")
 
     async def call(self, fn, *a):
         """A client call, or None if the daemon is down or paused (it reconnects next time)."""
+        if self.lock is None:
+            self.lock = asyncio.Lock()
         async with self.lock:
             try:
                 if not self.client:
                     await asyncio.wait_for(self.connect(), 5)
                 return await asyncio.wait_for(getattr(self.client, fn)(*a), 2)
-            except (OSError, ConnectionError, asyncio.TimeoutError, RuntimeError):
+            except (OSError, asyncio.TimeoutError):  # down or paused; anything else is a harness bug
                 if self.client:
                     await self.client.close()
                 self.client = None
@@ -444,6 +451,9 @@ class Soak:
         stop = asyncio.Event()
         bg = [asyncio.create_task(self.load(stop)), asyncio.create_task(self.watch(stop))]
         bg += [asyncio.create_task(self.feed(h, stop)) for h in self.hosts]
+        for t in bg:  # a load or check task that dies would leave the rest passing on nothing
+            t.add_done_callback(lambda t: t.cancelled() or t.exception() is None
+                                or self.fail(f"harness task stopped: {t.exception()!r}"))
         end = time.time() + self.a.hours * 3600 + self.a.minutes * 60
         hold = 5.0 if self.a.local else 60.0
         try:
