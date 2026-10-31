@@ -20,6 +20,9 @@ class Voided(RfsaError):
 
 
 async def _open(path):
+    if path.startswith("tcp:"):  # tcp:HOST:PORT, e.g. an SSH-forwarded socket (ssh -L PORT:/path/rfsa.sock)
+        host, port = path[4:].rsplit(":", 1)
+        return await asyncio.open_connection(host, int(port), limit=2**20)
     if path.startswith("\\\\.\\pipe\\"):  # Windows named pipe: needs the default Proactor loop
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=2**20)
