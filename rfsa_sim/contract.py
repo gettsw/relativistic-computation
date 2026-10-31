@@ -75,6 +75,17 @@ SCENARIOS = {
         cut=[100, 405, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
         writes=[[20, 1, _w("deposit", 10)], [200, 2, _w("withdraw_if", 50)], [300, 2, _w("deposit", 3)],
                 [405, 2, _w("withdraw", 5)], [600, 0, _w("withdraw_if", 30)], [700, 2, _w("deposit", 1)]]),
+    # rejoin-ahead with more writes and losses: copies of folded events arrive late and are dropped,
+    # and node 2's voided writes, cited by events here and gone once it is back, count as present
+    "settle": dict(
+        n=3, accounts={"acct": 100}, delay=[[0, 5, 5], [5, 0, 5], [10, 30, 0]],
+        drops=[["frontier", 2, 0, 1], ["event", 0, 2, 1], ["fetch_reply", 1, 2, 1]],
+        cut=[100, 405, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
+        writes=[[20, 1, _w("deposit", 10)], [126, 1, _w("withdraw_if", 47)], [154, 2, _w("withdraw_if", 14)],
+                [200, 2, _w("withdraw_if", 50)], [243, 0, _w("withdraw_if", 30)], [279, 0, _w("withdraw_if", 9)],
+                [300, 2, _w("deposit", 3)], [317, 1, _w("deposit", 25)], [405, 2, _w("withdraw", 5)],
+                [407, 2, _w("deposit", 39)], [520, 0, _w("withdraw_if", 25)], [600, 0, _w("withdraw_if", 30)],
+                [700, 2, _w("deposit", 1)]]),
     "join": dict(  # node 3 asks node 0 to join while 1 and 2 write; admitted by vote, starts from a snapshot
         n=3, spares=1, accounts={"acct": 100}, delay=_delay(4, 5, 7), drops=[], cut=None,
         hb=50, rtx=200, fetch_after=10, until=1200,
