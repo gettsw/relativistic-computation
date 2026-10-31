@@ -135,12 +135,16 @@ async def run(exe, profile, n, rate, secs, tmp):
                 break
             await asyncio.sleep(0.01)
         settle = time.perf_counter() - t_heal
+        # the slowest writes fold last: wait for every final notice, or the percentile leaves them out
+        while time.perf_counter() - t_heal < 25 and any((origin[e], e) not in finals for e in sent):
+            await asyncio.sleep(0.01)
         q = n // 2 + 1
         durable = [sorted(seen[e])[q - 1] - t for e, t in sent.items() if len(seen.get(e, ())) >= q]
         final = [finals[origin[e], e] - t for e, t in sent.items() if (origin[e], e) in finals]  # at the node written to
+        no_final = len(sent) - len(final)  # notices never seen (a lagging subscriber drops some)
         return dict(profile=profile, nodes=n, cores=cores, client=client, kb_node_s=kb_node_s, udp=udp, writes=len(sent), durable_per_s=len(durable) / secs,
                     ack_p99=pct(acks, 99) * 1e3, p50=pct(durable, 50) * 1e3, p95=pct(durable, 95) * 1e3,
-                    p99=pct(durable, 99) * 1e3, final50=pct(final, 50) * 1e3, final99=pct(final, 99) * 1e3, lost=len(sent) - sum(len(seen.get(e, ())) == n for e in sent),
+                    p99=pct(durable, 99) * 1e3, final50=pct(final, 50) * 1e3, final99=pct(final, 99) * 1e3, no_final=no_final, lost=len(sent) - sum(len(seen.get(e, ())) == n for e in sent),
                     converged=all(s["delivered"] == len(sent) and s["state"] == ss[0]["state"] for s in ss),
                     settle_ms=settle * 1e3, rss_mb=max(peak_rss_kb(p.pid) for p in procs) / 1024)
     finally:
@@ -166,8 +170,9 @@ async def main(a):
                 r = await run(a.daemon, profile, n, a.rate, a.secs, tmp)
                 rows.append(r)
                 u = r["udp"]
+                unseen = f" ({r['no_final']} unseen)" if r["no_final"] else ""
                 print(f"| {n} | {profile} | {r['writes']} | {r['durable_per_s']:.0f} | {r['ack_p99']:.1f} "
-                      f"| {r['p50']:.0f} / {r['p95']:.0f} / {r['p99']:.0f} | {r['final50']:.0f} / {r['final99']:.0f} "
+                      f"| {r['p50']:.0f} / {r['p95']:.0f} / {r['p99']:.0f} | {r['final50']:.0f} / {r['final99']:.0f}{unseen} "
                       f"| {r['lost']} | {r['converged']} "
                       f"| {r['settle_ms']:.0f} | {r['rss_mb']:.1f} | {r['cores']:.2f} ({r['client']:.2f}) | {r['kb_node_s']:.0f} "
                       f"| {u['RcvbufErrors']} / {u['SndbufErrors']} / {u['InErrors']} |", flush=True)

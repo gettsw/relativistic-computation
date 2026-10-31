@@ -82,7 +82,11 @@ class Client:
 
     async def block(self, peers):
         """Partition this node from `peers` (node ids); [] heals."""
-        await self._call(cmd="block", peers=list(peers))
+        return await self._call(cmd="block", peers=list(peers))
+
+    async def loss(self, rate):
+        """Drop that fraction of incoming peer messages (testing); 0 heals."""
+        return await self._call(cmd="loss", rate=rate)
 
     async def updates(self):
         """Subscribe on a dedicated connection; returns an async iterator of update dicts.

@@ -2,6 +2,7 @@
 
     python tests/soak.py --config hosts.json --hours 72 --out soak.jsonl      # 3-5 machines over SSH
     python tests/soak.py --local 3 --minutes 10 --out soak.jsonl              # dry run on one Linux box
+    sbatch -N 3 tests/soak_slurm.sh 72                                        # on a SLURM cluster
 
 hosts.json:
     {"key": "/etc/rfsa/cluster.key", "evict": 3000, "retire": 600000, "accounts": "d=0,a=1000,b=1000",
@@ -20,17 +21,24 @@ reverted and followed by a calm period, each step logged with a timestamp. After
     (sampled every second throughout);
   - per node: RSS, open files, state.json size; and the time from write to final, from each
     daemon's own notice.
+  - after a kill -9 and restart: the restarted node's checkpoint hasn't gone back, and the writes
+    it last reported final still are.
 Faults (remote): loss 1/5/10/15% (netem on each host's iface), one node partitioned and (5 nodes) a
-2-3 split (iptables), kill -9 then restart, SIGSTOP for 5-60 s, clock stepped +-30 s, the data disk
-filled, a node replaced for good (killed, its data wiped, retired, a fresh one joins at its
-address), and with --reboot a host rebooted. --local: partitions use the daemon's block command,
-loss uses netem on lo inside a private network namespace, and clock, disk and reboot are skipped.
-Hosts need passwordless sudo for tc, iptables, date and fallocate. Keep "retire" well above the
-longest fault (90 s remote, 7.5 s local): a node cut off that long is retired, and by design never
-rejoins under its old id. Exits 1 on any failed check.
+2-3 split (iptables), kill -9 then restart (once quickly, so the node recovers from its own disk,
+and once past --evict, so it rejoins by snapshot), SIGSTOP for 30-90 s, clock stepped +-30 s, the
+data disk filled, a node replaced for good (killed, its data wiped, retired, a fresh one joins at
+its address), and with --reboot a host rebooted. A fault that fails to apply is a failed check.
+Hosts need passwordless sudo for tc, iptables and date. With "root": false in the config (no
+sudo, as on a SLURM cluster), partitions use the daemons' block command and loss their loss
+command, and clock, disk and reboot are skipped. --local does the same on one Linux machine, but
+with netem on lo inside a private network namespace for loss. --slurm: one daemon per node of the
+SLURM job, the driver on the first, no sudo, data in each node's /tmp (tests/soak_slurm.sh).
+Keep "retire" well above the longest fault (90 s remote, 7.5 s local): a node cut off that long is
+retired, and by design never rejoins under its old id. Exits 1 on any failed check.
 """
 import argparse
 import asyncio
+import collections
 import json
 import os
 import random
@@ -48,6 +56,7 @@ from rfsa_client import Client, RfsaError  # noqa: E402
 CALM_S = 120.0       # after each fault: the cluster must settle within this
 LOCAL_CALM_S = 10.0
 LOSS_WINDOW_S = 0.5  # writes acknowledged this soon before a kill -9 may be lost
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
 
 
 class Host:
@@ -58,6 +67,8 @@ class Host:
         self.ssh, self.addr = spec.get("ssh"), spec["addr"]
         self.data, self.daemon = spec["data"], spec["daemon"]
         self.sock = spec.get("socket") or os.path.join(self.data, "rfsa.sock")
+        # the daemon's own command line, not the driver's or a shell's that merely mentions it
+        self.pat = shlex.quote("^" + self.daemon + " ")
         self.proc = self.tunnel = None
         self.args, self.killed = [], None  # how the daemon was last started; when it was last killed
         self.client, self.lport = None, None
@@ -67,7 +78,7 @@ class Host:
 
     def sh(self, cmd, check=False):
         """Run `cmd` on the host; its output."""
-        argv = ["ssh", "-o", "BatchMode=yes", self.ssh, cmd] if self.ssh else ["sh", "-c", cmd]
+        argv = [*SSH, self.ssh, cmd] if self.ssh else ["sh", "-c", cmd]
         r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if check and r.returncode:
             raise RuntimeError(f"{self.addr}: {cmd}: {r.stderr.strip()}")
@@ -88,7 +99,7 @@ class Host:
 
     def signal(self, sig):
         if self.ssh:
-            self.sh(f"pkill -{sig} -f {shlex.quote(self.daemon)}")
+            self.sh(f"pkill -{sig} -f {self.pat}")
         elif self.proc and self.proc.poll() is None:
             os.kill(self.proc.pid, getattr(__import__("signal"), f"SIG{sig}"))
             if sig == "KILL":
@@ -107,8 +118,7 @@ class Host:
                 s.bind(("127.0.0.1", 0))
                 self.lport = s.getsockname()[1]
                 s.close()
-                self.tunnel = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-N", "-L",
-                                                f"127.0.0.1:{self.lport}:{self.sock}", self.ssh])
+                self.tunnel = subprocess.Popen([*SSH, "-N", "-L", f"127.0.0.1:{self.lport}:{self.sock}", self.ssh])
             self.path = path = f"tcp:127.0.0.1:{self.lport}"
         for _ in range(200):
             try:
@@ -133,11 +143,23 @@ class Host:
 
     def resources(self):
         """RSS (MB), open files, state.json size (KB) of the daemon, or None if it isn't running."""
-        pid = "$(pgrep -f " + shlex.quote(self.daemon) + " | head -1)" if self.ssh else str(self.proc.pid if self.proc else 0)
+        pid = f"$(pgrep -f {self.pat} | head -1)" if self.ssh else str(self.proc.pid if self.proc else 0)
         out = self.sh(f"p={pid}; [ -d /proc/$p ] && echo $(grep VmRSS /proc/$p/status | awk '{{print $2}}') "
                       f"$(ls /proc/$p/fd | wc -l) $(stat -c %s {shlex.quote(self.data)}/state.json 2>/dev/null || echo 0)")
         parts = out.split()
         return dict(rss_mb=int(parts[0]) / 1024, fds=int(parts[1]), state_kb=int(parts[2]) / 1024) if len(parts) == 3 else None
+
+    def running(self):
+        if self.ssh:
+            return bool(self.sh(f"pgrep -f {self.pat}").strip())
+        return bool(self.proc and self.proc.poll() is None)
+
+    async def node_id(self):
+        """Its id now: a replaced node rejoins under a new one."""
+        s = await self.call("state")
+        if not s or s.get("id") is None:
+            raise RuntimeError(f"{self.addr}: no id (down or still joining)")
+        return s["id"]
 
 
 class Soak:
@@ -151,6 +173,7 @@ class Soak:
         self.failures, self.final_lat = [], []
         self.down = set()      # hosts whose daemon is stopped or paused for a fault
         self.quiet = False     # no new writes while a settle check runs
+        self.finals = collections.defaultdict(lambda: collections.deque(maxlen=200))  # host -> its writes found final
 
     def log(self, **row):
         row["t"] = round(time.time(), 3)
@@ -195,6 +218,8 @@ class Soak:
         while not stop.is_set():
             await asyncio.sleep(1)
             for h in self.hosts:
+                if h in self.down:
+                    continue
                 s = await h.call("state")
                 if s and s.get("checkpoint"):
                     d = s["checkpoint"].get("d", 0)
@@ -219,11 +244,11 @@ class Soak:
 
     async def resolve(self, limit=None):
         """Ask each open write's origin what became of it."""
-        open_ = [(e, w) for e, w in self.writes.items() if w[3] == "tentative"][:limit]
+        open_ = [(e, w) for e, w in self.writes.items() if w[3] == "tentative" and w[0] not in self.down][:limit]
         for eid, w in open_:
             s = await w[0].call("status", eid)
             if s and s["stage"] == "unknown":  # its origin lost it, or was replaced: ask the others
-                others = [await h.call("status", eid) for h in self.hosts if h is not w[0]]
+                others = [await h.call("status", eid) for h in self.hosts if h is not w[0] and h not in self.down]
                 s = next((o for o in others if o and o["stage"] not in ("tentative", "unknown")), s)
                 k = w[0].killed
                 if s["stage"] == "unknown" and k and 0 <= k - w[1] <= LOSS_WINDOW_S:
@@ -234,6 +259,7 @@ class Soak:
                 continue
             w[3] = s["stage"]
             if s["stage"] == "final":
+                self.finals[w[0].k].append(eid)
                 if len(w) == 5:  # its origin's notice gave the time; else it was polled
                     self.final_lat.append(w[4])
                 if s["applied"] and w[2]:
@@ -280,36 +306,52 @@ class Soak:
     def faults(self):
         hs, loc = self.hosts, self.a.local
         n = len(hs)
+        root = not loc and self.cfg.get("root", True)  # else no sudo: the daemons' own commands
 
-        def netem(spec):
+        async def ask(h, fn, *a):  # a control call that must work, or the fault didn't happen
+            if await h.call(fn, *a) is None:
+                raise RuntimeError(f"{h.addr}: {fn} got no answer")
+
+        def netem(spec, loss):
             async def f():
                 if loc:
                     subprocess.run(["tc", "qdisc", "replace", "dev", "lo", "root", "netem", "limit", "1000000",
                                     *spec.split()], check=True)
-                else:
+                elif root:
                     for h in hs:
                         h.sh(f"sudo tc qdisc replace dev {h.spec.get('iface', 'wg0')} root netem {spec}", check=True)
+                else:
+                    for h in hs:
+                        await ask(h, "loss", loss)
             return f
 
         def cut(group):
+            rules = []  # (host, iptables rule) added, so revert deletes exactly those
+
             async def on():  # the cut-off side keeps taking writes: they become final or voided
+                others = [o for o in hs if o not in group]
+                if not root:  # by node id, which changes when a node is replaced
+                    gid, oid = [await h.node_id() for h in group], [await o.node_id() for o in others]
+                    for h in group:
+                        await ask(h, "block", oid)
+                    for o in others:
+                        await ask(o, "block", gid)
+                    return
                 for h in group:
-                    others = [o for o in hs if o not in group]
-                    if loc:
-                        await h.call("block", [hs.index(o) for o in others])
-                        for o in others:
-                            await o.call("block", [hs.index(g) for g in group])
-                    else:
-                        for o in others:
-                            ip = o.addr.rsplit(":", 1)[0]
-                            h.sh(f"sudo iptables -I INPUT -s {ip} -j DROP; sudo iptables -I OUTPUT -d {ip} -j DROP", check=True)
+                    for o in others:
+                        ip = o.addr.rsplit(":", 1)[0]
+                        for rule in (f"INPUT -s {ip} -j DROP", f"OUTPUT -d {ip} -j DROP"):
+                            h.sh(f"sudo iptables -I {rule}", check=True)
+                            rules.append((h, rule))
 
             async def off():
-                for h in hs:
-                    if loc:
-                        await h.call("block", [])
-                    else:
-                        h.sh("for c in INPUT OUTPUT; do while sudo iptables -D $c 1 2>/dev/null; do :; done; done")
+                if not root:
+                    for h in hs:
+                        await ask(h, "block", [])
+                    return
+                while rules:
+                    h, rule = rules.pop()
+                    h.sh(f"sudo iptables -D {rule}", check=True)
             return on, off
 
         async def noop():
@@ -318,7 +360,7 @@ class Soak:
         victim = lambda: self.rng.randrange(n)  # noqa: E731
         out = []
         for p in (1, 5, 10, 15):
-            out.append((f"loss {p}%", netem(f"delay 2ms loss {p}%"), netem("delay 1ms")))
+            out.append((f"loss {p}%", netem(f"delay 2ms loss {p}%", p / 100), netem("delay 1ms", 0.0)))
         k = victim()
         out.append((f"partition {hs[k].addr}", *cut([hs[k]])))
         if n >= 5:
@@ -334,6 +376,24 @@ class Soak:
             h.start()  # as it was started: state.json wins over --id, --peers and --join
             await h.connect()
             self.down.discard(h)
+
+        async def recover():
+            """Back before its peers voted it out: what it serves now comes from its own disk."""
+            await restart()
+            h = hs[k]
+            s = await h.call("state")
+            if not s or s.get("checkpoint") is None:
+                raise RuntimeError(f"{h.addr}: no state after restart")
+            d, low = s["checkpoint"].get("d", 0), self.low.get(h.k, 0)
+            if d < low:
+                self.fail(f"{h.addr}: restarted with d's checkpoint at {d}, below the {low} it had")
+            for eid in list(self.finals[h.k]):
+                st = await h.call("status", eid)
+                if st and st["stage"] in ("tentative", "voided"):  # "unknown": history a snapshot didn't carry
+                    self.fail(f"{h.addr}: write {eid} was final before the kill -9, now {st['stage']}")
+        # quick: back within --evict, so it recovers from its own disk; then long: voted out first
+        short = self.cfg["evict"] / 1000 * self.rng.uniform(0.2, 0.5)
+        out.append((f"kill -9 {hs[k].addr}, back quickly", crash, recover, short))
         out.append((f"kill -9 {hs[k].addr}", crash, restart))
 
         async def pause():
@@ -355,23 +415,29 @@ class Soak:
         async def rejoin():
             h = hs[k]
             self.low.pop(h.k, None)  # a new node: its checkpoint starts from the snapshot it gets
+            self.finals.pop(h.k, None)
             seed = next(o for o in hs if o is not h)
             h.start(["--listen", h.addr, "--join", seed.addr])
             await h.connect()
             self.down.discard(h)
         out.append((f"replace {hs[k].addr}", replace, rejoin))
-        if not loc:
+        if root:
             out.append((f"clock +30 s on {hs[k].addr}", lambda: self._sh(hs[k], "sudo date -s '+30 seconds'"),
                         lambda: self._sh(hs[k], "sudo date -s '-30 seconds'")))
+
+            async def unfill():  # a daemon that can't write its log stops: start it again
+                await self._sh(hs[k], f"rm -f {shlex.quote(hs[k].data)}/fill")
+                if not hs[k].running():
+                    await restart()
             out.append((f"disk full on {hs[k].addr}",
                         lambda: self._sh(hs[k], f"fallocate -l $(df --output=avail -B1 {shlex.quote(hs[k].data)} | tail -1) {shlex.quote(hs[k].data)}/fill"),
-                        lambda: self._sh(hs[k], f"rm -f {shlex.quote(hs[k].data)}/fill")))
+                        unfill))
             if self.a.reboot:
                 out.append((f"reboot {hs[k].addr}", lambda: self._sh(hs[k], "sudo reboot"), restart))
         return out
 
     async def _sh(self, h, cmd):
-        h.sh(cmd)
+        h.sh(cmd, check=True)
 
     async def run(self):
         await self.boot()
@@ -384,15 +450,21 @@ class Soak:
             await asyncio.sleep(hold)
             await self.settle("start")
             while time.time() < end:
-                for name, apply, revert in self.faults():
+                for name, apply, revert, *held in self.faults():
                     if time.time() >= end:
                         break
                     if self.a.faults and not any(name.startswith(f) for f in self.a.faults):
                         continue
                     self.log(event="fault", name=name)
-                    await apply()
-                    await asyncio.sleep(self.rng.uniform(hold / 2, hold * 1.5))
-                    await revert()
+                    try:
+                        await apply()
+                    except Exception as e:  # noqa: BLE001 - any way it failed, the fault didn't happen
+                        self.fail(f"{name}: not applied: {e}")
+                    await asyncio.sleep(held[0] if held else self.rng.uniform(hold / 2, hold * 1.5))
+                    try:
+                        await revert()
+                    except Exception as e:  # noqa: BLE001
+                        self.fail(f"{name}: not reverted: {e}")
                     self.log(event="reverted", name=name)
                     await self.settle(name)
         finally:
@@ -422,11 +494,26 @@ def local_hosts(n, tmp, daemon):
     return cfg, [dict(addr=f"127.0.0.1:{p}", data=os.path.join(tmp, f"n{k}"), daemon=daemon) for k, p in enumerate(ports)]
 
 
+def slurm_hosts(daemon):
+    """One daemon per node of this SLURM job, reached over ssh (the driver runs on the first)."""
+    job = os.environ["SLURM_JOB_ID"]
+    nodes = subprocess.run(["scontrol", "show", "hostnames", os.environ["SLURM_JOB_NODELIST"]],
+                           capture_output=True, text=True, check=True).stdout.split()
+    key = os.path.abspath(f"cluster_{job}.key")  # in the run folder, which every node sees
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(secrets.token_hex(32))
+    port = 20000 + int(job) % 10000  # another job's daemons may share a node
+    cfg = dict(key=key, evict=3000, retire=600000, accounts="d=0,a=1000,b=1000", root=False)
+    return cfg, [dict(ssh=h, addr=f"{socket.gethostbyname(h)}:{port}", data=f"/tmp/rfsa-{job}", daemon=daemon)
+                 for h in nodes]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config")
     ap.add_argument("--local", type=int, metavar="N", help="N daemons on this machine instead")
-    ap.add_argument("--daemon", default="rfsa-daemon/target/release/rfsa-daemon", help="for --local")
+    ap.add_argument("--slurm", action="store_true", help="one daemon per node of this SLURM job")
+    ap.add_argument("--daemon", default="rfsa-daemon/target/release/rfsa-daemon", help="for --local and --slurm")
     ap.add_argument("--hours", type=float, default=0)
     ap.add_argument("--minutes", type=float, default=0)
     ap.add_argument("--rate", type=float, default=100.0, help="writes per second")
@@ -435,8 +522,8 @@ def main():
     ap.add_argument("--faults", nargs="+", help="only faults whose names start with these, e.g. partition kill")
     ap.add_argument("--out", default="soak.jsonl")
     a = ap.parse_args()
-    if bool(a.config) == bool(a.local):
-        raise SystemExit("give --config or --local")
+    if [bool(a.config), bool(a.local), a.slurm].count(True) != 1:
+        raise SystemExit("give one of --config, --local, --slurm")
     if a.local and sys.platform == "linux" and not os.environ.get("RFSA_NETNS") and os.geteuid() != 0:
         os.environ["RFSA_NETNS"] = "1"  # a private namespace, where netem on lo needs no root
         os.execvp("unshare", ["unshare", "-rn", "sh", "-c", 'ip link set lo up && exec "$@"', "sh",
@@ -444,12 +531,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rfsa-soak-") as tmp, open(a.out, "a") as out:
         if a.local:
             cfg, specs = local_hosts(a.local, tmp, os.path.abspath(a.daemon))
+        elif a.slurm:
+            cfg, specs = slurm_hosts(os.path.abspath(a.daemon))
         else:
             with open(a.config) as f:
                 cfg = json.load(f)
             specs = cfg["hosts"]
         hosts = [Host(k, s, cfg, tmp) for k, s in enumerate(specs)]
-        raise SystemExit(asyncio.run(Soak(hosts, cfg, a, out).run()))
+        rc = asyncio.run(Soak(hosts, cfg, a, out).run())
+        if a.slurm:  # keep each daemon's log, and leave nothing in the nodes' /tmp
+            job = os.environ["SLURM_JOB_ID"]
+            for k, h in enumerate(hosts):
+                h.sh(f"cp {shlex.quote(h.data)}/daemon.log {shlex.quote(os.path.abspath(f'daemon_{job}_{k}.log'))}; "
+                     f"rm -rf {shlex.quote(h.data)}")
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":

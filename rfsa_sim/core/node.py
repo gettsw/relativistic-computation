@@ -35,8 +35,9 @@
             past the cut (the lowest seq its voters had seen) become no-ops everywhere, and
             stability stops waiting for it. Until then nothing a pending vote hasn't seen is folded
   rejoin    a member that hears from an evicted node sends it a snapshot of its state. The node
-            installs it and votes itself back in; members second that vote, and until the decision
-            the server and the seconders keep holding events for it. A node that has folded further
+            installs it and, at its next advert (a daemon saves it first), votes itself back in;
+            members second that vote, and until the decision the server and the seconders keep
+            holding events for it. A node that has folded further
             than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards, and
             events it held that the snapshot lacks are offered again after it installs (it may have
             advertised them, and peers may have folded them on the strength of that): others', and
@@ -414,17 +415,19 @@ class Node:
 
     def on_snapshot(self, snap):
         """Joining: start from a member's state. Evicted: replace local state with a member's, then
-        vote this node back in."""
+        vote this node back in at its next advert (a daemon saves the snapshot first: once members
+        count it back in, they will not send it another)."""
         if self.i is None:
             if self.addr in snap["peers"]:
                 self.i = snap["peers"].index(self.addr)
                 self.install(snap)
             return
-        if self.i not in snap["out"] or snap["epoch"] < self.epoch or (self.i in self.out and self.my_vote is not None):
+        if (self.i not in snap["out"] or snap["epoch"] < self.epoch
+                or self.i in self.out and (self.my_vote is not None or self.reask)):  # asking already
             return
         self.install(snap)
         if self.my_vote is None:  # else the snapshot holds this node's vote for its epoch already
-            self.vote(self.out - {self.i})
+            self.reask = True
 
     def install(self, snap):
         """Take a member's state. Events this node held that the snapshot lacks are offered again

@@ -387,7 +387,8 @@ impl<S: StateMachine> Node<S> {
                 continue;
             }
             self.ledger.fold(&eid);
-            self.fseq.insert(author, seq);
+            let f = self.fseq.entry(author).or_default();
+            *f = (*f).max(seq);
             for k in &mut self.known {
                 k.remove(&eid);
             }
@@ -727,7 +728,8 @@ impl<S: StateMachine> Node<S> {
     }
 
     /// Joining: start from a member's state. Evicted: replace local state with a member's, then
-    /// vote this node back in.
+    /// vote this node back in at its next advert (the daemon saves the snapshot first: once members
+    /// count it back in, they will not send it another).
     fn on_snapshot(&mut self, snap: Snapshot, cx: &mut Ctx) {
         if self.joining.is_some() {
             if let Some(i) = snap.peers.iter().position(|p| *p == self.addr) {
@@ -739,14 +741,13 @@ impl<S: StateMachine> Node<S> {
         }
         if !snap.out.contains(&self.i)
             || snap.epoch < self.epoch
-            || (self.out.contains(&self.i) && self.my_vote.is_some())
+            || (self.out.contains(&self.i) && (self.my_vote.is_some() || self.reask)) // asking already
             || !self.install(snap, cx)
             || self.my_vote.is_some() // the snapshot holds this node's vote for its epoch already
         {
             return;
         }
-        let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
-        self.vote((back, vec![], BTreeSet::new()), cx);
+        self.reask = true; // at the next advert: the daemon saves the snapshot first
     }
 
     /// False, changing nothing, if the application can't restore the snapshot's state. Events

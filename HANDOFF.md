@@ -12,14 +12,15 @@
 
 | PR | Branch | Item |
 |---|---|---|
-| #7 | `claude/bold-gagarin-688efb` | 2: dead epochs end stalled membership rounds, plus five rejoin and settle fixes the tests turned up |
+| #7 | `claude/bold-gagarin-688efb` | 2: dead epochs end stalled membership rounds, plus five rejoin and settle fixes the tests turned up, and three a review found |
 | #8 | `claude/item3-retire` | 3: `--retire MS` retires departed nodes |
 | #9 | `claude/item7-finality` | 7: `status`, `final()`, feed notices |
 | #10 | `claude/item1-deploy` | 1: README deployment guide (WireGuard); replays analysed |
-| #11 | `claude/item4-soak` | 4 and 5: soak harness (`tests/soak.py`), fold markers in the event log, LAN latency profiles, RESULTS.md section 15 |
+| #11 | `claude/item4-soak` | 4 and 5: soak harness (`tests/soak.py`, with `--slurm`), fold markers in the event log, stopping on failed disk writes, LAN latency profiles, RESULTS.md section 15 |
 
+- **Reviewed:** an independent review of #7 and #11 found 3 protocol bugs, 2 daemon bugs and 4 harness false passes. All are fixed on these branches, each with a test (ROADMAP items 2 and 4 list them). Each fix to #7 was merged forward into #8 to #11.
 - **Not done:**
-  - the 72-hour soak runs on 3 and then 5 real machines. These are item 4's exit gate; the harness and a clean local dry run are done.
+  - the 72-hour soak runs on 3 and then 5 real machines. These are item 4's exit gate; the harness and a clean local dry run are done. JARVIS (Stevens SLURM cluster) CPU nodes fit: `tests/soak_slurm.sh`, no root there, so no clock, disk or reboot faults.
   - item 6 (gossip), deferred by decision.
   - item 2 still has one known hang: a member that dies mid-vote (ROADMAP item 2).
 - Every check below passed on the last run of each branch.
@@ -27,7 +28,7 @@
 ## Layout
 
 - `rfsa_sim/core/node.py`: the Python reference replica. Its docstring is the protocol spec.
-- `rfsa_sim/contract.py` and `contract_golden.json`: scripted scenarios. The Rust port must reproduce the golden file byte for byte. The scenarios are conflict, lost-parent, partition-heal, evict-rejoin, rejoin-ahead, settle, stall-revote, retire and join.
+- `rfsa_sim/contract.py` and `contract_golden.json`: scripted scenarios. The Rust port must reproduce the golden file byte for byte. The scenarios are conflict, lost-parent, partition-heal, evict-rejoin, rejoin-ahead, settle, stall-revote, retire, two-rejoin, rejoin-own-vote and join.
 - `rfsa-daemon/`: the Rust daemon.
   - `src/sm.rs`: the `StateMachine` trait, the interface an application implements.
   - `src/core/node.rs`: a port of `node.py`, generic over the state machine. It also holds `status` and the feed notices, which are daemon-only.
@@ -40,10 +41,11 @@
 - `tests/`: tests that start real daemons.
   - `test_daemon_partition.py`.
   - `test_daemon_chaos.py`: netem; Linux only, runs in a user namespace. `--profiles lan1 lan5 lan10 lan15` give the LAN latency rows.
-  - `soak.py`: the soak harness. It runs over SSH on 3–5 hosts, or `--local N` on one Linux machine.
+  - `soak.py`: the soak harness. It runs over SSH on 3–5 hosts, `--slurm` on a SLURM job's nodes, or `--local N` on one Linux machine.
+  - `soak_slurm.sh`: the SLURM job script (`sbatch -N 3 tests/soak_slurm.sh 72`).
 - `rfsa_sim/benchmarks/RESULTS.md`: every measured number, with its caveats. Section 15 is real daemons on a lossy LAN plus the soak dry run.
 - `rfsa_sim/benchmarks/clock_chaos.py`: clock faults, pauses and isolation (section 14). CI runs `--gate`; run seeds 1–6 locally after protocol changes.
-- Simulator tests worth knowing: `test_settled.py` (no id set kept), and `test_membership_races.py` (20 seeds, xfails only the known hang).
+- Simulator tests worth knowing: `test_settled.py` (no id set kept), and `test_membership_races.py` (20 seeds, xfails only the known hang, plus the review's three races).
 
 ## How to verify
 
@@ -73,6 +75,8 @@ Environment notes for this Windows machine:
   - Call WSL from Bash with single quotes. In PowerShell, `$HOME` gets expanded on the Windows side.
 - Write patch scripts to files, not heredocs. Heredocs here mangle `\n` and `\\` inside Python strings, and an unbalanced quote breaks them outright.
 - `pkill -f soak.py` from inside `bash -lc` kills that shell too. Match on `python3 tests/soak.py`.
+- `$?` doesn't survive `wsl -d Ubuntu -- bash -lc '...'` from here (it reads 0 or empty). Test success with `&& echo pass || echo fail`, or run a script file.
+- The static JARVIS build: `rustup target add x86_64-unknown-linux-musl` (done in WSL), then `cargo build --release --target x86_64-unknown-linux-musl`.
 
 ## Design decisions to keep
 
@@ -89,9 +93,15 @@ Environment notes for this Windows machine:
   - Members second before proposing. A member that still hears a node an open eviction names votes for no change.
 - **Joining.** The lowest-id member sponsors a join, the others second it, and it admits no one while a member is quiet.
   - Each new address is appended to `peers`, so the newcomer gets the same id on every node.
-  - A rejoining node re-offers others' events it held that the snapshot lacked, and records its own cut-off writes as voided.
+  - A rejoining node re-offers events it held that the snapshot lacked (others', and its own votes), and records its own cut-off writes as voided.
+  - It asks back in at its next advert, after the daemon has saved the snapshot: once members count it in, they won't send another.
+  - An evicted node refuses writes until it is back in (in the reference too), so its next write descends from every staying member's vote.
+- **A node's vote in an epoch is its vote event**, taken on delivery, also when replayed after a restart: it never votes twice, and keeps holding back what the returning node hasn't seen.
+- **Askers take turns.** After a dead epoch, nodes asking back in ask again in id order, 3 adverts apart.
 - **Retiring.** A retired node's void gap closes for good, and its `peers` entry becomes `""`. Its address can come back only by `--join`, as a new id.
 - **Final answers survive a crash.** After each compaction that folds anything, the event log gets `{"folded": key}` and is synced before a client can see the outcome. On replay the markers re-fold.
+- **Stop rather than take an answer back.** With its log unwritable a node neither advertises nor folds. If a fold marker or the save after a snapshot fails, it exits with status 1 before anything goes out (the runtime is single-threaded, so nothing reaches a client until the loop yields).
+- **Own events reach the OS before peers.** A kill -9 can't make a node forget an event its peers have (it would reuse that seq). A power cut still can: README, "Surviving crashes". This costs 14–26% of single-node write throughput.
 - **Every peer message is sealed** (`net.rs`): a 32-byte HMAC-SHA256 tag under the cluster key, over the sender's address and the JSON, checked before parsing.
 - **`apply` returning Err is a no-op, not a failure.** It is also how `applied: false` is reported. The bank's failed `withdraw_if` and the register's losing `cas` return Err.
 - **`deliver` counts votes first**, before delivering an event whose author is unknown.
@@ -101,7 +111,8 @@ Environment notes for this Windows machine:
 ## Known limits (in the README and RESULTS.md)
 
 - **Weaker guarantee:** about 0.9% of tentative outcomes are reversed after a heal. `status` and `final()` show it.
-- **Latency:** time to final p99 is 335 ms at 5% LAN loss, 0.8 s at 10% and 1.5 s at 15%. Typical durable latency is still about 2x Raft's p50 under WAN-like loss.
+- **Latency:** time to final p99 is 369 ms at 5% LAN loss, 0.7 s at 10% and 1.5 s at 15%. Typical durable latency is still about 2x Raft's p50 under WAN-like loss.
+- **After a power cut or kernel crash,** a node may have sent writes its disk lost. Wipe its `--data` and `--join` it as a new node.
 - **Membership:**
   - one join per epoch;
   - a member dying mid-vote can hang membership changes (ROADMAP item 2; the fix is a quorum protocol);
@@ -115,6 +126,6 @@ Environment notes for this Windows machine:
 ## Suggested next steps
 
 1. **Merge PRs #7–#11 in order.**
-2. **Run the soak on real machines:** 72 hours on 3 hosts, then 72 on 5, over WireGuard, using `tests/soak.py --config`. Record the numbers in RESULTS.md section 15. This is the milestone's exit gate.
+2. **Run the soak on real machines:** 72 hours on 3 hosts, then 72 on 5. On JARVIS: a 30-minute smoke run on `compute-short` first (`sbatch -N 3 -p compute-short -t 00:50:00 tests/soak_slurm.sh 0.5`), then `sbatch -N 3 tests/soak_slurm.sh 72` and `-N 5`. Elsewhere with root, over WireGuard, `tests/soak.py --config`. Record the numbers in RESULTS.md section 15. This is the milestone's exit gate.
 3. **If membership churn is realistic, a quorum-based membership protocol** (ROADMAP item 2's open case).
 4. **Gossip,** only if a target grows past about 20 nodes (ROADMAP item 6).

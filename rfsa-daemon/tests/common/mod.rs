@@ -66,6 +66,10 @@ impl Daemon {
         self.cmd(json!({"cmd": "block", "peers": peers}));
     }
 
+    pub fn loss(&mut self, rate: f64) -> Value {
+        self.cmd(json!({"cmd": "loss", "rate": rate}))
+    }
+
     pub fn shutdown(&mut self) {
         writeln!(self.stdin, "{}", json!({"cmd": "shutdown"})).unwrap();
         assert!(self.child.wait().unwrap().success());

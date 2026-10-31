@@ -86,6 +86,17 @@ impl EventLog {
         }
     }
 
+    /// Hand everything appended so far to the OS: it then survives this process being killed, not
+    /// a power cut. False if the log is broken.
+    pub fn flush(&mut self) -> bool {
+        if self.broken.is_none() {
+            if let Err(e) = self.file.flush() {
+                self.broken = Some(e.to_string());
+            }
+        }
+        self.broken.is_none()
+    }
+
     /// Everything appended so far is on disk. Call before advertising; Err means don't.
     pub fn sync(&mut self) -> io::Result<()> {
         if let Some(e) = &self.broken {

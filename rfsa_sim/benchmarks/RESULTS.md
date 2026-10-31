@@ -671,42 +671,47 @@ file now holds the Rust port to the fix.
 
 | netem | durable p50 / p95 / p99 ms | final p50 / p99 ms | lost | settle ms | peak RSS MB | KB/node/s |
 |---|---:|---:|---:|---:|---:|---:|
-| delay 5 ms | 6 / 14 / 16 | 65 / 92 | 0 | 24 | 3.5 | 53 |
-| delay 1 ms, loss 1% | 2 / 11 / 13 | 67 / 134 | 0 | 26 | 3.8 | 48 |
-| delay 1 ms, loss 5% | 2 / 11 / 18 | 99 / 335 | 0 | 13 | 3.8 | 51 |
-| delay 1 ms, loss 10% | 2 / 57 / 131 | 237 / 799 | 0 | 71 | 4.0 | 59 |
-| delay 1 ms, loss 15% | 12 / 137 / 248 | 418 / 1,474 | 0 | 145 | 4.5 | 77 |
-| delay 100 ±50 ms, loss 10% | 149 / 299 / 358 | 998 / 2,923 | 0 | 156 | 5.9 | 134 |
-| delay 200 ±100 ms, loss 15% | 418 / 722 / 902 | 2,529 / 6,390 | 0 | 261 | 7.4 | 266 |
+| delay 5 ms | 8 / 21 / 24 | 82 / 116 | 0 | 14 | 3.8 | 55 |
+| delay 1 ms, loss 1% | 2 / 17 / 20 | 76 / 203 | 0 | 12 | 3.8 | 49 |
+| delay 1 ms, loss 5% | 2 / 18 / 40 | 100 / 369 | 0 | 13 | 4.0 | 52 |
+| delay 1 ms, loss 10% | 5 / 34 / 59 | 235 / 665 | 0 | 196 | 4.2 | 61 |
+| delay 1 ms, loss 15% | 15 / 150 / 307 | 496 / 1,545 | 0 | 221 | 4.8 | 84 |
+| delay 100 ±50 ms, loss 10% | 144 / 282 / 339 | 949 / 2,030 | 0 | 168 | 4.8 | 134 |
+| delay 200 ±100 ms, loss 15% | 409 / 640 / 732 | 2,245 / 4,485 | 0 | 205 | 6.2 | 241 |
 
-- **The 700 ms goal (ROADMAP item 5) holds on a LAN up to 5% loss:** p99 to final is 335 ms. Durable p99 stays under 250 ms even at 15% loss.
-- **Final latency is what grows with loss.** Folding needs every member's advert to have covered the write, so one lost advert costs a whole heartbeat round (50 ms). That compounds at 10–15% loss: 799 ms and 1.5 s at p99. The WAN-like rows wait on the delay as well.
+- **The 700 ms goal (ROADMAP item 5) holds on a LAN up to 5% loss:** p99 to final is 369 ms. Durable p99 stays under 310 ms even at 15% loss.
+- **Final latency is what grows with loss.** Folding needs every member's advert to have covered the write, so one lost advert costs a whole heartbeat round (50 ms). That compounds at 10–15% loss: 665 ms and 1.5 s at p99. The WAN-like rows wait on the delay as well.
+- **Re-measured after a review.** The first run stopped timing at convergence, before the slowest writes had folded, so the final column left them out. The test now waits for every write's final notice (none went missing). This run is also on the daemon that flushes each write before sending it (README, "Performance"). Runs vary: at 10% loss, p99 to final was 799 ms in the first run and 665 ms here.
 - **Cheap levers, unused** because the goal holds where the cluster is meant to run (ROADMAP item 5): advertise right after a local write, a shorter heartbeat on small clusters.
 - One machine: the 5 daemons share its CPU, and every row converged with nothing lost.
 
-**Soak dry run.** `python tests/soak.py --local 3 --minutes 4 --rate 50` (ROADMAP item 4).
+**Soak dry run.** `python tests/soak.py --local 3 --minutes 6 --rate 50` (ROADMAP item 4), re-run after the review on the fixed daemon and harness.
 - **Setup:** 3 release daemons in a private namespace on one machine, with `--evict 1000 --retire 30000`.
-- **Faults, one at a time:** loss 1/5/10/15% (netem on loopback); one node partitioned (the daemons' `block` command); `kill -9` then restart; `SIGSTOP` for 2.5–7.5 s; one node replaced for good (killed, its data wiped, retired, a fresh node joining at its address).
+- **Faults, one at a time:** loss 1/5/10/15% (netem on loopback); one node partitioned (the daemons' `block` command); `kill -9` then restart, once within `--evict` (the node recovers from its own disk) and once past it (it rejoins by snapshot); `SIGSTOP` for 2.5–7.5 s; one node replaced for good (killed, its data wiped, retired, a fresh node joining at its address).
 - **Not run on one machine:** clock steps, a full disk and reboots; they need real hosts.
-- **Checks after every fault:** all checkpoints equal; every acknowledged write final or voided; the deposit account adding up; no checkpoint ever going back, sampled every second.
+- **Checks after every fault:** all checkpoints equal; every acknowledged write final or voided; the deposit account adding up; no checkpoint ever going back, sampled every second. Right after the quick restart: the node's checkpoint hasn't gone back, and the writes it last reported final still are.
 
 | | result |
 |---|---|
-| fault cycles | 3 (25 settle checks) |
+| fault cycles | 4 (39 settle checks) |
 | failed checks | 0 |
 | lost writes | 0 (none even in the allowed window just before a `kill -9`) |
-| voided writes | 57–64 per partition, as expected: written on the cut-off node |
+| voided writes | 56–130 per partition, as expected: written on the cut-off node |
 | settle after each fault | 0.5 s (the checker's own pause) |
-| final p50 / p99 ms, loss faults | 57–184 / 86–640 |
-| final p99 ms, around partition, kill and pause | 960–1,060 |
-| RSS per node | 3.5–5.5 MB, flat |
+| final p50 / p99 ms, loss faults | 68–141 / 119–613 |
+| final p99 ms, around partition, the long `kill -9` and pause | 920–1,028 |
+| final p99 ms, around the quick `kill -9` | 327–563 |
+| RSS per node | 4.0–5.3 MB, flat |
 | state.json | grows to about 420 KB, then flat: the last 10,000 final outcomes kept for `status` |
+
+**The harness catches what it should.** The same run against the daemon from before the fold markers (PR #10's) fails at the first quick `kill -9`: the restarted node's checkpoint of the deposit account went from 533 back to 0, and the writes it had reported final were tentative again (1,186 failed checks, exit status 1). The first version of the harness passed that daemon: its only `kill -9` held the node down past `--evict`, so it came back by snapshot.
 
 **Defects the dry runs found, fixed with this section:**
 - **A restarted node took final answers back.** `kill -9` between checkpoints lost its folding progress: it restarted from the last `state.json` (saved every 30 s) and re-folded only once its peers advertised again. The log now records each compaction's progress, `{"folded": key}`, synced before a client can see the answer as final, and a restart replays it. Test: `final_answers_survive_a_crash_before_the_next_checkpoint`.
 - **The harness itself:** concurrent requests shared one client connection, the consistency check needed a quiet cut, and `--retire` was shorter than a partition fault. A node cut off longer than `--retire` is retired and never rejoins under its id, by design: keep `--retire` well above the longest outage you expect.
+- **Found by an independent review** (ROADMAP item 4 has the full list): failed disk writes could still take a final answer back or diverge a node (the daemon now stops instead), a node's own write could reach its peers but not its log, and four harness checks could pass falsely.
 
-**Still to do:** the real run, 72 hours each on 3 and then 5 machines over WireGuard (ROADMAP item 4), with clock, disk and reboot faults. This section's numbers come from one machine.
+**Still to do:** the real run, 72 hours each on 3 and then 5 machines (ROADMAP item 4): over WireGuard with clock, disk and reboot faults where there is root, or on a SLURM cluster's CPU nodes without them (`tests/soak_slurm.sh`). This section's numbers come from one machine.
 
 ## Summary against the stated goals
 
@@ -723,5 +728,5 @@ file now holds the Rust port to the fix.
 | A safe pruning window with margin | Boundary found: compaction completes if and only if the window is at least the largest stability lag (about 4 s here, exact to one height); p99 is not enough. Age pruning never saved memory; prune only stable events. |
 | DAG traffic advantage grows with density | Not met: about 5.8x over VC+sync from 80 to 160 nodes (5.0x at 40), flat; DAG bytes still about n^1.9 because frontier adverts go all-to-all. |
 | v0.2 p99 under 10-15% loss below 700 ms, ahead of Raft | Partly met: 538 ms at 10% loss (Raft 1,577); 1,131 ms at 15% loss (Raft 2,248). p50 is about 2x Raft's. Converged with nothing lost in every run. |
-| p99 below 700 ms on a lossy LAN (real daemons, section 15) | Met up to 5% loss: 18 ms durable, 335 ms to final. To final at 10% and 15% loss: 799 ms and 1.5 s. Durable stays under 250 ms. |
+| p99 below 700 ms on a lossy LAN (real daemons, section 15) | Met up to 5% loss: 40 ms durable, 369 ms to final. To final at 10% and 15% loss: 665 ms and 1.5 s. Durable stays under 310 ms. |
 | Safety that doesn't depend on clocks (v0.3 vs time-based Raft reads) | Met for v0.3's own, weaker guarantees under every clock fault. But drift alone didn't break lease reads either: it took a partition plus a clock running below 0.8x. ReadIndex Raft is clock-free and was never stale. Found and fixed 2 v0.3 rejoin defects (checkpoint regression, orphaned voided events). |

@@ -31,7 +31,7 @@ in `contract_golden.json`, and the sizes include that work.
 | 7 | Answers can change | **done**: `status`, `final()`, feed notices | M | yes |
 | 1 | No encryption | **done**: deployment guide (WireGuard), replays checked; native encryption later | S now | no |
 | 4 | Never run on real hardware | **harness done**, dry run clean; 72-hour runs on real machines to do | L | yes (it is the gate) |
-| 5 | Latency misses its target | **done**: 335 ms p99 to final at 5% LAN loss | S–M | no |
+| 5 | Latency misses its target | **done**: 369 ms p99 to final at 5% LAN loss | S–M | no |
 | 6 | All-to-all scaling | **later**: gossip when the target grows past about 20 nodes | L | no |
 
 Items 8, 2, 3 and 7 land before the soak test starts, so the soak tests the code that will ship.
@@ -254,16 +254,44 @@ daemon's socket through `ssh -L` (the client now takes `tcp:HOST:PORT`).
   - RSS, open files, `state.json` size, and time to final from each daemon's own notice.
 - **Local mode:** `--local N` runs the same schedule on one Linux machine, in a private network
   namespace. Partitions use the daemons' `block` command; clock, disk and reboot are skipped.
+- **Without root** (`"root": false`, or `--slurm`): partitions use `block` and loss the daemons'
+  `loss` command (each drops that fraction of incoming peer messages); clock, disk and reboot are
+  skipped. `--slurm` runs one daemon per node of a SLURM job, the driver on the first, data in each
+  node's `/tmp`; `tests/soak_slurm.sh` is the job script (`compute-long`, 7-day limit, on JARVIS).
 
-**Dry run** (RESULTS.md section 15): 3 fault cycles, 0 failed checks, 0 lost writes, flat RSS.
+**Dry run** (RESULTS.md section 15), re-run after the review's fixes: 4 fault cycles (39 checks), 0
+failed checks, 0 lost writes, flat RSS.
 
 **What the dry runs fixed:** a restarted node took final answers back. It lost its folding progress
 since the last `state.json`. Fold markers in the event log fix it, with a daemon test.
 
-**Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines over
-WireGuard, with `--retire` well above the longest fault (the harness holds faults up to 90 s). They
-need the machines; the command is in the harness docstring. Their numbers go into RESULTS.md
-section 15.
+**What an independent review found, fixed:**
+- **The `kill -9` fault couldn't see the bug the fold markers fix.** The node was always down past
+  `--evict`, so it came back by snapshot, which hid what its own disk had lost. There are now two
+  `kill -9` faults: one back within `--evict`, after which the restarted node's checkpoint and the
+  answers it last gave as final are checked straight away, and the long one. Against the daemon
+  from before the fold markers, the quick one fails, as it should.
+- **Failed disk writes could still take a final answer back, or diverge a node.** With its log
+  unwritable, a node kept folding and told clients "final"; and after a snapshot it couldn't save,
+  replaying its old log's fold markers folded the wrong history. Now a node with an unwritable log
+  neither advertises nor folds, and one whose fold marker or post-snapshot save fails stops (exit
+  status 1) before anyone hears. A node that installs a snapshot asks back in at its next advert,
+  after the save, so if it stops, its peers still count it out and send it another.
+- **A node's own write could reach its peers but not its log** (a `kill -9` before the buffer was
+  written). Restarted, it would reuse that write's seq for another one. Own events now reach the OS
+  before they are sent; a power cut can still do this (README, "Surviving crashes").
+- **Harness checks that could pass falsely:** partitions after a node was replaced named stale ids
+  (now the nodes' current ids); a fault that failed to apply went unnoticed (now a failed check);
+  the remote partition's revert deleted every iptables rule on the host (now only its own); calls
+  to a stopped node stalled the checks for seconds each (now skipped while it is down).
+- **Time to final left out the slowest writes** (`test_daemon_chaos.py` stopped at convergence,
+  before the last writes folded). It now waits for every notice; section 15's numbers are
+  re-measured.
+
+**Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines, with
+`--retire` well above the longest fault (the harness holds faults up to 90 s). Over WireGuard with
+root, or on a SLURM cluster's CPU nodes without it (`sbatch -N 3 tests/soak_slurm.sh 72`, then
+`-N 5`; no clock, disk or reboot faults there). Their numbers go into RESULTS.md section 15.
 
 ## 5. Latency misses its target (done: met on a LAN up to 5% loss)
 
@@ -271,9 +299,9 @@ Measured on real daemons under netem (RESULTS.md section 15), with 5 nodes and a
 
 | loss | durable p99 | time to final, p99 |
 |---|---|---|
-| 5% | 18 ms | 335 ms |
-| 10% | 131 ms | 799 ms |
-| 15% | 248 ms | 1.5 s |
+| 5% | 40 ms | 369 ms |
+| 10% | 59 ms | 665 ms |
+| 15% | 307 ms | 1.5 s |
 
 Per this item's rule, that's accepted and recorded, since p99 at 5% loss is under 700 ms. The
 README now states what to expect.
