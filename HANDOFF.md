@@ -1,41 +1,49 @@
-# Handoff: RFSA v0.3 (branch `claude/handoff-md-9cbd12`)
+# Handoff: RFSA toward production on a small trusted cluster
 
 ## State
 
-- This branch holds v0.2 (the five commits below, from `claude/partition-heal-test-daemon-0e4343`) plus v0.3, the pluggable state machine. **Not pushed**, no PR.
-- v0.3: the engine is generic over `sm::StateMachine` (`rfsa-daemon/src/sm.rs`). The bank ledger moved to `src/apps/bank.rs`; `src/apps/kv.rs` is a second application, a key-value register. The daemon picks one with `--app bank|kv`. The Python simulator takes a `StateMachine` instance (`rfsa_sim/core/ledger.py`), and both golden contracts still match byte for byte.
-- v0.3 breaks two interfaces: the `state` reply's `balances` key is now `state`, and old `state.json` files with unstable entries no longer load, because the entry format changed.
-- Uncommitted on `claude/loving-agnesi-4c09da`:
-  - the clock-fault benchmark (`clock_chaos.py`);
-  - fixes for the two rejoin defects it found. A node rejoining with a checkpoint ahead of the snapshot keeps its checkpoint. Peers drop pending voided events once their author is back. Both are in Python and Rust, with a new contract scenario, `rejoin-ahead`.
-  - The new `Ledger.folded` and `Snapshot.folded` fields are `serde(default)`, so older `state.json` files and peers still load.
-- Every test below passed on the last run.
+- `ROADMAP.md` is the plan: 3–7 nodes on a trusted private network. Its checklist says what is done.
+- **On main:**
+  - v0.3, the pluggable state machine;
+  - cluster-key authentication (PR #3);
+  - the roadmap (PR #4);
+  - item 8, references that carry keys (PR #5).
+- **Open, stacked:** each PR is based on the one before. Merge them in order; each one's base then becomes `main`.
 
-| Commit | What |
-|---|---|
-| `74fb768` | v0.2: quorum compaction, evict-and-rejoin of silent nodes, snapshots over TCP, `tests/test_daemon_partition.py` |
-| `cec8c93` | Benchmarks: v0.2 and OCC against Raft (`jitter_test.py`), with a seeded CI gate (`--gate`) |
-| `7f63a04` | `test_complexity_scaling`: relaxed an R2 cutoff that failed under CPU load |
-| `39ee783` | Real daemons under `tc netem` (`tests/test_daemon_chaos.py`), its CI step, the 20/50/100-node sweep |
-| `bccb035` | Dynamic membership: `--listen ADDR --join MEMBER` adds a node to a running cluster |
+| PR | Branch | Item |
+|---|---|---|
+| #7 | `claude/bold-gagarin-688efb` | 2: dead epochs end stalled membership rounds, plus five rejoin and settle fixes the tests turned up |
+| #8 | `claude/item3-retire` | 3: `--retire MS` retires departed nodes |
+| #9 | `claude/item7-finality` | 7: `status`, `final()`, feed notices |
+| #10 | `claude/item1-deploy` | 1: README deployment guide (WireGuard); replays analysed |
+| #11 | `claude/item4-soak` | 4 and 5: soak harness (`tests/soak.py`), fold markers in the event log, LAN latency profiles, RESULTS.md section 15 |
+
+- **Not done:**
+  - the 72-hour soak runs on 3 and then 5 real machines. These are item 4's exit gate; the harness and a clean local dry run are done.
+  - item 6 (gossip), deferred by decision.
+  - item 2 still has one known hang: a member that dies mid-vote (ROADMAP item 2).
+- Every check below passed on the last run of each branch.
 
 ## Layout
 
 - `rfsa_sim/core/node.py`: the Python reference replica. Its docstring is the protocol spec.
-- `rfsa_sim/contract.py` and `contract_golden.json`: scripted scenarios. The Rust port must reproduce the golden file byte for byte. The scenarios are conflict, lost-parent, partition-heal, evict-rejoin, rejoin-ahead and join.
+- `rfsa_sim/contract.py` and `contract_golden.json`: scripted scenarios. The Rust port must reproduce the golden file byte for byte. The scenarios are conflict, lost-parent, partition-heal, evict-rejoin, rejoin-ahead, settle, stall-revote, retire and join.
 - `rfsa-daemon/`: the Rust daemon.
   - `src/sm.rs`: the `StateMachine` trait, the interface an application implements.
-  - `src/core/node.rs`: a port of `node.py`, generic over the state machine.
-  - `src/core/ledger.rs`: the state machine's checkpoint plus the unstable operations, replayed in canonical order.
+  - `src/core/node.rs`: a port of `node.py`, generic over the state machine. It also holds `status` and the feed notices, which are daemon-only.
+  - `src/core/ledger.rs`: the state machine's checkpoint plus the unstable operations, replayed in canonical order. It keeps the last 10,000 final outcomes.
   - `src/apps/bank.rs`, `src/apps/kv.rs`: the two applications.
-  - `src/net.rs`: UDP, plus TCP for snapshots.
-  - `src/main.rs`: command-line flags (`--app` included), the write-ahead log, `state.json`, and the local socket ingress.
-- `rfsa-client/`: the Python client and `test_client.py`.
+  - `src/net.rs`: UDP, plus TCP for snapshots, sealed with the cluster key.
+  - `src/wal.rs`: the event log, with events plus fold markers.
+  - `src/main.rs`: command-line flags, `state.json`, and the local socket ingress.
+- `rfsa-client/`: the Python client (`status`, `final`, and `tcp:HOST:PORT` paths) and `test_client.py`.
 - `tests/`: tests that start real daemons.
   - `test_daemon_partition.py`.
-  - `test_daemon_chaos.py`: netem; Linux only, runs in a user namespace.
-- `rfsa_sim/benchmarks/RESULTS.md`: every measured number, with its caveats. The summary table is at the end.
-- `rfsa_sim/benchmarks/clock_chaos.py`: clock drift, frozen clocks, pauses and isolation, comparing lease-read Raft, ReadIndex Raft and v0.3 (RESULTS.md section 14). CI runs `--gate`.
+  - `test_daemon_chaos.py`: netem; Linux only, runs in a user namespace. `--profiles lan1 lan5 lan10 lan15` give the LAN latency rows.
+  - `soak.py`: the soak harness. It runs over SSH on 3–5 hosts, or `--local N` on one Linux machine.
+- `rfsa_sim/benchmarks/RESULTS.md`: every measured number, with its caveats. Section 15 is real daemons on a lossy LAN plus the soak dry run.
+- `rfsa_sim/benchmarks/clock_chaos.py`: clock faults, pauses and isolation (section 14). CI runs `--gate`; run seeds 1–6 locally after protocol changes.
+- Simulator tests worth knowing: `test_settled.py` (no id set kept), and `test_membership_races.py` (20 seeds, xfails only the known hang).
 
 ## How to verify
 
@@ -54,49 +62,59 @@ python tests/test_daemon_chaos.py rfsa-daemon/target/debug/rfsa-daemon --secs 3
 ```bash
 python -m rfsa_sim.benchmarks.clock_chaos --gate
 ```
+```bash
+python tests/soak.py --local 3 --minutes 4 --rate 50 --daemon rfsa-daemon/target/release/rfsa-daemon
+```
 
 Environment notes for this Windows machine:
 - On Windows, cargo needs `~/.cargo/bin` added to `PATH`.
-- The netem test runs only under WSL Ubuntu 24.04. Build there with `CARGO_TARGET_DIR=$HOME/rfsa-target`, and call WSL from Bash with single quotes. In PowerShell, `$HOME` gets expanded on the Windows side.
-- Write patch scripts to files. Heredocs mangle `\n` inside Python strings.
+- The netem test and the soak harness run only under WSL. The distribution is named `Ubuntu`: `wsl -d Ubuntu`.
+  - Build there with `CARGO_TARGET_DIR=$HOME/rfsa-target-b`.
+  - Call WSL from Bash with single quotes. In PowerShell, `$HOME` gets expanded on the Windows side.
+- Write patch scripts to files, not heredocs. Heredocs here mangle `\n` and `\\` inside Python strings, and an unbalanced quote breaks them outright.
+- `pkill -f soak.py` from inside `bash -lc` kills that shell too. Match on `python3 tests/soak.py`.
 
 ## Design decisions to keep
 
-- **Membership changes are DAG events.** A vote is `{"op":"evict","epoch":k,"out":[[j,seq],...]}`, with an optional `"add":[addr,...]`. The `add` key is omitted when empty, so older event ids stay unchanged.
-- **Decision rule.** A change is decided when every member that stays votes for the same `(out, add)`, and those members are at least a majority of the current members. A second decision in the same epoch would need a majority of the same set, so the two would share a voter.
-- **Joining.** The lowest-id member sponsors a join and the other members second it.
+- **References carry keys.** Every reference to an event carries `[author, seq, height]` beside its id: the parents inside an event, and the tips in a frontier advert. It is not hashed; the cluster key covers it in transit.
+  - A reference is *settled* if its seq is at or below the highest seq folded from that author, or it is void for good (gone). A settled reference counts as present.
+  - Nodes keep no ids beyond their store.
+  - Settle by author, not by the checkpoint key: a node back from an old snapshot writes new events below other nodes' checkpoint key.
+- **Gone events** don't hold folding up and don't move the checkpoint key. They stay stored until the vote that brought their author back has folded, or the vote that retired it.
+- **Membership changes are DAG events.** A vote is `{"op":"evict","epoch":k,"out":[[j,seq],...]}`, with optional `"add":[addr,...]` and `"retire":[j,...]`. Both keys are omitted when empty, so older event ids stay unchanged.
+- **Decision rule.** A change is decided when every member that stays votes for the same `(out, add, retire)`, and those members are at least a majority of the current members.
+- **Dead epochs.** An epoch dies once no change can win it: every change voted for needs a member who voted otherwise, and fewer than a quorum of members are left to vote.
+  - Votes are final, so dead is monotone and can't hold for an epoch some node decided.
+  - Every node moves on with no change. A member whose vote wasn't the lowest-id voter's defers 3 adverts.
+  - Members second before proposing. A member that still hears a node an open eviction names votes for no change.
+- **Joining.** The lowest-id member sponsors a join, the others second it, and it admits no one while a member is quiet.
   - Each new address is appended to `peers`, so the newcomer gets the same id on every node.
-  - The joiner refuses writes until a snapshot arrives.
-  - The snapshot now carries `peers`.
-- **Every peer message is sealed** (`net.rs`): a 32-byte HMAC-SHA256 tag under the cluster key (`--key-file`, required), over the sender's address, a newline, and the JSON. `decode` checks the tag before parsing, for UDP and the TCP snapshot path alike, so a member can't be impersonated by another key holder from a different address either. This is transport only: event ids, the core and the contract are untouched.
-- **Messages from strangers.** A sealed message from an address outside `peers` is dropped, except a `hello`, and a snapshot while the node is joining.
-- **`deliver` counts votes first.** It tallies votes before delivering an event whose author is unknown, because the votes admitting that author can arrive in the same batch.
-- **Event payloads stay `serde_json::Value`.** An event id is the hash of its canonical JSON, so the payload is kept in the form that gets hashed. The typed `S::Operation` is parsed once on delivery (`Ledger::add`) and on decode. The client's write is parsed, checked against the checkpoint (`StateMachine::check`) and re-serialized before it is emitted, so every node parses exactly what was hashed.
-- **`apply` returning Err is a no-op, not a failure.** Every replica gets the same Err, so the operation stays in the order with no effect. Peers' operations skip `check`, so `apply` has to reject anything it can't handle; the bank ledger runs `check` inside `apply`.
-- **`"op": "evict"` is reserved** for votes. Ingress refuses an operation that serializes to it.
-- **`wire_size` exists for the golden file.** The simulator charges 16 bytes per account for a snapshot's state, and the golden send log records that size.
+  - A rejoining node re-offers others' events it held that the snapshot lacked, and records its own cut-off writes as voided.
+- **Retiring.** A retired node's void gap closes for good, and its `peers` entry becomes `""`. Its address can come back only by `--join`, as a new id.
+- **Final answers survive a crash.** After each compaction that folds anything, the event log gets `{"folded": key}` and is synced before a client can see the outcome. On replay the markers re-fold.
+- **Every peer message is sealed** (`net.rs`): a 32-byte HMAC-SHA256 tag under the cluster key, over the sender's address and the JSON, checked before parsing.
+- **`apply` returning Err is a no-op, not a failure.** It is also how `applied: false` is reported. The bank's failed `withdraw_if` and the register's losing `cas` return Err.
+- **`deliver` counts votes first**, before delivering an event whose author is unknown.
+- **`"op": "evict"` is reserved** for votes.
+- **`wire_size` exists for the golden file.**
 
 ## Known limits (in the README and RESULTS.md)
 
-- **Typical latency is higher than Raft's.** v0.2's p50 is about 2x Raft's under loss.
-- **Missed latency target:** p99 is 1.1 s at 15% loss, against the 700 ms goal.
-- **Weaker guarantee:** about 0.9% of tentative outcomes are reversed after a heal.
-- **Cost grows faster than node count:** bandwidth grows roughly with n² and CPU with n^1.7–2.1, because frontier adverts and syncs go all-to-all. 100 nodes under chaos used 16 cores for 190 writes/s, and was the first point where UDP receive buffers overflowed.
+- **Weaker guarantee:** about 0.9% of tentative outcomes are reversed after a heal. `status` and `final()` show it.
+- **Latency:** time to final p99 is 335 ms at 5% LAN loss, 0.8 s at 10% and 1.5 s at 15%. Typical durable latency is still about 2x Raft's p50 under WAN-like loss.
 - **Membership:**
   - one join per epoch;
-  - departed nodes stay in `peers`, marked out;
-  - an epoch in which members disagree (one votes add, another votes evict) stalls further changes, though writes keep working;
-  - `--join` is ignored once `state.json` exists.
-- **Peer traffic is authenticated, not encrypted, and not replay-protected.** A single cluster-wide pre-shared key: whoever holds it is a member-to-be, and a key change means restarting every node. A captured message can be replayed from the same address; events are deduplicated, but an old frontier advert or hello is accepted again. Encryption is left to the network (WireGuard, IPsec).
-- **Weak Raft baseline:** no batching, PreVote or CheckQuorum in `jitter_test.py`. The read baselines in `clock_chaos.py` add PreVote.
-- **An evicted node that never returns** leaves its void gap open. Peers then keep fetching the parents of the few of its voided events they hold pending. Once a node votes back in, those events are dropped (RESULTS.md section 14).
-- **Applications are compiled in.** The host loop lives in `main.rs`, which picks an application with `--app`. An out-of-tree application would need the host moved into the library.
-- **Snapshot state is a JSON number array** on the wire, about 3.5 bytes per byte. That is fine for the two applications here; use hex or a binary frame once an application's state gets large.
+  - a member dying mid-vote can hang membership changes (ROADMAP item 2; the fix is a quorum protocol);
+  - `--join` is ignored once `state.json` exists;
+  - a node that loses `--data` must rejoin with `--join` as a new node.
+- **Cost grows faster than node count** (all-to-all adverts); fine at 3–7 nodes (ROADMAP item 6).
+- **Peer traffic is authenticated, not encrypted.** Replays can't change data, but they cost bandwidth and can admit a ghost node until it is voted out. Run over WireGuard (README, "Deploying on several computers").
+- **No rolling upgrades** from v0.3: the wire format and `state.json` changed.
+- **Applications are compiled in. Snapshot state is a JSON number array** on the wire.
 
 ## Suggested next steps
 
-1. **Push and open a PR** to `main`, then check CI on Linux and Windows. The netem step needs the AppArmor sysctl that is already in `ci.yml`.
-2. **Gossip instead of all-to-all frontier adverts and syncs.** This is the main scaling cost, and the "flat per-node bandwidth" goal is still unmet.
-3. **Recover from a stalled epoch.** For example, a timeout after which members re-vote on the lowest-id member's change.
-4. **Remove departed nodes from `peers` for good**, once they are out and stable. That step could also drop a departed node's pending voided events, which nothing else drops while its gap stays open.
-5. **Harden peer security**: replay protection (a per-sender counter or timestamp inside the tag), encryption (an AEAD such as ChaCha20-Poly1305 in place of the HMAC), and per-node keys so one node's key can be revoked without rotating everyone's.
+1. **Merge PRs #7–#11 in order.**
+2. **Run the soak on real machines:** 72 hours on 3 hosts, then 72 on 5, over WireGuard, using `tests/soak.py --config`. Record the numbers in RESULTS.md section 15. This is the milestone's exit gate.
+3. **If membership churn is realistic, a quorum-based membership protocol** (ROADMAP item 2's open case).
+4. **Gossip,** only if a target grows past about 20 nodes (ROADMAP item 6).
