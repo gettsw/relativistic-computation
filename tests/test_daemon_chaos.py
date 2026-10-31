@@ -87,7 +87,8 @@ async def run(exe, profile, n, rate, secs, tmp):
 
         async def watch(c):
             async for u in await c.updates():
-                seen.setdefault(u["event"]["id"], []).append(time.perf_counter())
+                if "event" in u:  # the feed also carries final and changed notices
+                    seen.setdefault(u["event"]["id"], []).append(time.perf_counter())
         subs = [asyncio.create_task(watch(c)) for c in clients]
         await asyncio.sleep(0.2)  # subscriptions are in place before any write
 
