@@ -27,7 +27,7 @@ in `contract_golden.json`, and the sizes include that work.
 | 0 | Merge PR #3 (authentication) | now | — | yes |
 | 8 | Seen-id set grows forever | **done**: references carry keys, no id set | M | yes: it fails a multi-day soak |
 | 2 | Membership rounds can stall | **mostly done**: dead epochs; a death mid-vote still hangs | M | yes |
-| 3 | Departed nodes never leave `peers` | **fix the leak now**, keep the entry | S–M | yes |
+| 3 | Departed nodes never leave `peers` | **done**: `--retire MS` | S–M | yes |
 | 7 | Answers can change | **fix now** (client API), accept the behaviour | M | yes |
 | 1 | No encryption | **accept** on a trusted net, document it; native encryption later | S now | no |
 | 4 | Never run on real hardware | **fix now**: soak test, the milestone's exit gate | L | yes (it is the gate) |
@@ -141,29 +141,31 @@ including each evicted node's cut, and a quorum decides it. That replaces the al
 Size L. It belongs before the soak test only if the soak shows that deaths during membership
 changes are realistic for 3–7 nodes; churn is low there, so this stays a known limit for now.
 
-## 3. Departed nodes stay in `peers` (fix the leak, keep the entry)
+## 3. Departed nodes stay in `peers` (done)
 
-**Decision.** Keep the entry. Ids are indices into `peers`, so removing one would renumber every
-later node. A departed node's entry costs a few dozen bytes, which is nothing at 3–7 nodes with
-rare churn. What must go is the **work** a departed node causes:
+**Done.** With `--retire MS` (it needs `--evict`), a member votes to retire a node that has been out
+for that long. It is a membership change like the others, `{"op": "evict", ..., "retire": [j]}`
+with `out` unchanged, and members second it.
 
-- peers keep fetching the parents of its voided events they hold pending, forever (RESULTS.md
-  section 14, "Still open");
-- its per-peer knowledge set, and whatever is still sent to its address.
+**What retirement does:**
+- the node's void gap closes for good, so everything it wrote past its cut is gone: settled
+  everywhere, so pending events stop waiting for parents and fetches stop;
+- its address becomes `""` in `peers`, so nothing is sent to it and its messages count as a
+  stranger's;
+- its id is never reused, but its address is free: a machine there comes back with `--join` as a
+  new node.
 
-**Approach.** Add a **retired** state, reached by a membership vote like eviction: either a
-`retire` command from an operator, or automatically once a node has been out for `--retire MS`
-(default off). On retirement, members drop that author's pending voided events, cancel their
-fetches, free its per-peer state and stop sending to its address. A retired address can rejoin only
-with `--join`, as a new id. That makes the existing pending-voided-event cleanup unconditional for
-retired authors, which avoids the case it was careful about: an author that came back but whose vote
-has not arrived yet.
+A node that lost its `--data` must come back the same way, because it would reuse sequence
+numbers.
 
-**Done when:**
-- a contract scenario (`retire`) evicts a node that never returns, retires it, and shows no pending
-  events and no fetches for it afterwards;
-- the soak test (item 4) includes one node replaced for good, and fetch traffic returns to its
-  baseline afterwards.
+**Checks:**
+- Contract scenario `retire`: a write only the dead node had keeps its peers fetching. That stops
+  once the node is retired, and nothing more is sent to it. Without `t_retire` the fetches never
+  stop.
+- Daemon test `dead_node_is_retired_and_its_address_rejoins_as_a_new_node`.
+
+Left out: an operator `retire` command. The timer covers replacing a machine; add the command if an
+operator needs to retire a node sooner.
 
 ## 7. Answers can change (accept the behaviour, fix the API)
 
@@ -300,7 +302,7 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 - [x] PR #3 merged
 - [x] 8: no seen-id set; `settle` scenario
 - [x] 2: dead epochs; `stall-revote` scenario (a death mid-vote still hangs: quorum protocol, later)
-- [ ] 3: retire departed nodes; `retire` scenario
+- [x] 3: retire departed nodes (`--retire`); `retire` scenario
 - [ ] 7: `status`, change and final events, client `final()`
 - [ ] 1: README "Deploying" section (WireGuard, what HMAC covers)
 - [ ] 4: soak harness; two clean 72-hour runs; RESULTS.md section 15

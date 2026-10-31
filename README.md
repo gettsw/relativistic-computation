@@ -212,9 +212,11 @@ other computer had received it yet.
   it is too big for one UDP packet, so `--evict` also needs the TCP port of each peer address).
 - **Joining is one at a time, and not undone.** A new computer joins a running cluster with
   `--join` (see the quick start); the others vote it in, one per round, without restarting.
-  A computer that leaves for good stays on everyone's list as voted out: the vote needs a
-  majority of the current members, not of everyone ever listed, so it doesn't block later
-  changes, but nothing removes the entry. If members vote for different changes in the same
+  A computer that leaves for good stays on everyone's list as voted out, unless you pass
+  `--retire MS` (with `--evict`): the others then retire a computer that has been voted out that
+  long. Its leftover writes are dropped everywhere, nothing more is sent to it, and its address is
+  free again: the same machine, or another at that address, comes back with `--join` as a new
+  computer. A computer that loses its `--data` folder must come back that way too. If members vote for different changes in the same
   round (one to add a computer while another removes a silent one), the round is abandoned once
   no change can win it, and they vote again, removals first. One case still hangs: a computer
   dies after every other member has voted for a change that also needs its vote (it may have

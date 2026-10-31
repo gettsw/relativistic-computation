@@ -63,6 +63,12 @@
             first, since an admission needs every member's vote. Still open: if a member dies
             after every other member has seconded a change that needs its vote, that epoch never
             ends (no vote is final enough to prove it dead)
+  retire    with t_retire set, a node that has been out that long is retired by vote ({"op":
+            "evict", ..., "retire": [j]}, out unchanged; members second it). Its void gap closes for
+            good, so everything it wrote past its cut is gone, settled everywhere: pending events
+            stop waiting for parents and fetches stop. Its address becomes "" in peers: nothing is
+            sent to it, and its messages count as a stranger's. It comes back only by joining, as a
+            new node with a new id (the address is free again)
   addresses peers[j] is node j's address, a string. In the simulator node k's address is str(k),
             so spares must be admitted in index order for ids to match cluster indices
 """
@@ -78,6 +84,7 @@ from .prune import is_stable
 HASH = 16  # bytes per event id
 DEFER = 3  # adverts a member waits before proposing again after a dead epoch it didn't lead
 QUIET = 0.25  # of t_evict: a member this long silent may be dying, so changes that need it wait
+RETIRED = 1 << 53  # a retired node's void gap ends here: it never comes back under its id
 
 
 def quorum(n):
@@ -107,10 +114,12 @@ class CausalEvent:
 class Cluster:
     """What the nodes share: event loop, transport, timing, delivery hook, counters."""
 
-    def __init__(self, n, sim, net, sm, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0):
+    def __init__(self, n, sim, net, sm, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0,
+                 t_retire=None):
         """sm: the StateMachine every node starts from a copy of. spares: extra nodes, outside the
         cluster at first, that ask node 0 to let them join."""
         self.sim, self.net, self.fetch_after, self.rtx, self.t_evict = sim, net, fetch_after, rtx, t_evict
+        self.t_retire = t_retire  # retire a node out this long (None: never)
         self.hook = hook or (lambda i, ev: None)  # hook(node index, event) on every delivery
         self.stats = defaultdict(int)
         self.stats.update(parents=[], attempts=[], fold_lag_h=[])
@@ -149,14 +158,16 @@ class Node:
         self.heard = [0.0] * n             # when each peer was last heard from
         self.epoch, self.out = 0, set()    # membership changes decided so far; who is evicted
         self.votes = {}                    # epoch -> {voter: vote event}
-        self.my_vote = None                # out-set this node voted for in the current epoch
+        self.my_vote = None                # (out, add, retire) this node voted for in the current epoch
+        self.outed = {}                    # out node -> when this node saw it voted out
         self.defer = 0                     # adverts left before it may propose again (dead epochs)
         self.pinned, self.served = set(), {}  # evicted peers sent a snapshot; when
         self.void = {}                     # author -> [[lo, hi, epoch]]: seqs lo < s < hi are no-ops
 
     # --- sending
     def send(self, j, kind, msg, size):
-        self.send_to(self.peers[j], kind, msg, size)
+        if self.peers[j]:  # "": retired
+            self.send_to(self.peers[j], kind, msg, size)
 
     def send_to(self, addr, kind, msg, size):
         cl, dst, src = self.cl, int(addr), self.i  # the sender's id when it sends, None while joining
@@ -212,15 +223,27 @@ class Node:
         if out != self.out and not self.defer and len([j for j in mem if j not in out]) >= quorum(len(mem)):
             self.vote(out)
             return
+        t, retire = self.cl.sim.t, self.retirable()
+        if self.cl.t_retire is not None and not self.defer and not self.others_voted():
+            old = {j for j in retire if t - self.outed.get(j, t) > self.cl.t_retire}
+            if old:
+                self.vote(self.out, retire=old)
+                return
         hears = set(mem) - self.silent(QUIET)
         if any({j for j, _ in ev.payload["out"]} & hears for ev in self.votes.get(self.epoch, {}).values()):
             self.vote(self.out)
 
-    def vote(self, out, add=()):
-        self.my_vote = (frozenset(out), tuple(add))
+    def retirable(self):
+        """Out nodes not retired and not asking back in."""
+        return {j for j in self.out if self.peers[j] and any(g[1] is None for g in self.void.get(j, []))}
+
+    def vote(self, out, add=(), retire=()):
+        self.my_vote = (frozenset(out), tuple(add), frozenset(retire))
         payload = {"op": "evict", "epoch": self.epoch, "out": [[j, self.top[j]] for j in sorted(out)]}
         if add:
             payload["add"] = list(add)
+        if retire:
+            payload["retire"] = sorted(retire)
         self.emit(payload)
 
     def tally(self):
@@ -228,8 +251,8 @@ class Node:
         the sponsor's vote to add a node."""
         while True:
             vs = self.votes.get(self.epoch, {})
-            keys = {v: (frozenset(j for j, _ in ev.payload["out"]), tuple(ev.payload.get("add", ())))
-                    for v, ev in vs.items()}
+            keys = {v: (frozenset(j for j, _ in ev.payload["out"]), tuple(ev.payload.get("add", ())),
+                        frozenset(ev.payload.get("retire", ()))) for v, ev in vs.items()}
             mem = self.members()
             won = next((k for k in keys.values() if len([j for j in mem if j not in k[0]]) >= quorum(len(mem))
                         and all(keys.get(j) == k for j in mem if j not in k[0])), None)
@@ -240,12 +263,15 @@ class Node:
                 self.die(keys, mem)
                 continue
             # second: a peer asking back in or the sponsor's admission, unless a member they need has
-            # gone quiet (its vote may never come); or an eviction this node agrees with
-            evict, quiet = self.out | self.silent(), self.silent(QUIET)
-            back = next((v for v in sorted(keys) if (v in self.out and keys[v] == (frozenset(self.out - {v}), ())
-                                                     or v in mem and keys[v][1] and keys[v][0] == self.out)
+            # gone quiet (its vote may never come); an eviction this node agrees with; a retirement
+            evict, quiet, none = self.out | self.silent(), self.silent(QUIET), frozenset()
+            back = next((v for v in sorted(keys) if (v in self.out and keys[v] == (frozenset(self.out - {v}), (), none)
+                                                     or v in mem and keys[v][1] and keys[v][0] == self.out
+                                                     and not keys[v][2])
                          and not quiet
-                         or v in mem and not keys[v][1] and self.out < keys[v][0] <= evict), None)
+                         or v in mem and keys[v][1:] == ((), none) and self.out < keys[v][0] <= evict
+                         or v in mem and keys[v][:2] == (self.out, ()) and keys[v][2] and keys[v][2] <= self.retirable()),
+                        None)
             if back is not None and self.my_vote is None and self.i not in self.out:
                 self.vote(*keys[back])
                 continue
@@ -262,7 +288,7 @@ class Node:
         """Move on from a dead epoch with no change. A node asking back in asks again."""
         self.cl.stats["dead_epochs"] += 1
         lead = keys[min(v for v in keys if v in mem)] if any(v in mem for v in keys) else None
-        mine, back = self.my_vote, (frozenset(self.out - {self.i}), ())
+        mine, back = self.my_vote, (frozenset(self.out - {self.i}), (), frozenset())
         self.votes.pop(self.epoch, None)
         self.epoch, self.my_vote = self.epoch + 1, None
         self.defer = DEFER if mine is not None and mine != lead else 0
@@ -270,7 +296,7 @@ class Node:
             self.vote(self.out - {self.i})
 
     def decide(self, key, vs):
-        out, add = key
+        out, add, retire = key
         stay = [v for v in self.members() if v not in out]
         for j in sorted(out - self.out):  # only what every voter had seen from j still counts
             cut = min(dict(vs[v].payload["out"])[j] for v in stay)
@@ -281,6 +307,13 @@ class Node:
             for eid, ent in list(self.ledger.live.items()):
                 if ent[1] == j and cut < self.store[eid].seq and (hi is None or self.store[eid].seq < hi):
                     self.ledger.void(eid)
+            self.outed[j] = self.cl.sim.t
+        for j in sorted(retire):  # its gap closes for good: all it wrote past the cut is gone
+            for g in self.void[j]:
+                if g[1] is None:
+                    g[1] = RETIRED
+            self.peers[j] = ""
+            self.outed.pop(j, None)
         for a in add:  # the same order everywhere, so the same id everywhere
             if a not in self.peers:
                 self.peers.append(a)
@@ -290,6 +323,7 @@ class Node:
                 self.heard.append(self.cl.sim.t)
         self.votes.pop(self.epoch, None)
         self.out, self.epoch, self.my_vote, self.pinned = set(out), self.epoch + 1, None, set()
+        self.outed = {j: t for j, t in self.outed.items() if j in self.out}
 
     def on_hello(self, addr):
         """A node asking to join (or a new member still waiting for its snapshot)."""
@@ -397,7 +431,7 @@ class Node:
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
         self.known = [set() for _ in range(self.n)]
         self.my_vote, self.pinned, self.heard = None, set(), [self.cl.sim.t] * self.n
-        self.defer = 0
+        self.defer, self.outed = 0, {j: self.cl.sim.t for j in self.out}
         for ev in held:
             if (ev.author != self.i and ev.id not in self.store and ev.id not in self.pending
                     and not self.settled(ev.id, ev.ref())):
@@ -418,7 +452,7 @@ class Node:
             if kind == "snapshot":
                 self.on_snapshot(m)
             return
-        if src is None or src >= self.n:
+        if src is None or src >= self.n or not self.peers[src]:  # a stranger, or retired
             if kind == "hello":
                 self.on_hello(m)
             return
@@ -575,11 +609,14 @@ class Node:
             for k in self.known:
                 k.discard(eid)
             del self.store[eid]
-        back = {(e.author, e.seq) for e in self.store.values() if e.payload.get("op") == "evict"}
+        votes = [e for e in self.store.values() if e.payload.get("op") == "evict"]
+        back = {(e.author, e.seq) for e in votes}
+        retiring = {j for e in votes for j in e.payload.get("retire", ())}
         for eid in passed:
             ev = self.store[eid]
             hi = next(h for lo, h, _ in self.void[ev.author] if h is not None and lo < ev.seq < h)
-            if (ev.author, hi) not in back:  # the vote that brought its author back is folded: stable
+            # the vote that brought its author back (or retired it) is folded: every member holds it
+            if (ev.author not in retiring) if hi == RETIRED else ((ev.author, hi) not in back):
                 self.ledger.drop(eid)
                 for k in self.known:
                     k.discard(eid)

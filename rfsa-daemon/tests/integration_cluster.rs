@@ -186,6 +186,44 @@ fn new_node_joins_a_running_cluster() {
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done) && s[3]["id"] == 3);
 }
 
+/// A node dies for good: with --evict and --retire the other two vote it out, then retire it (its
+/// address leaves `peers`), and a fresh machine at the same address joins as a new node, id 3.
+#[test]
+fn dead_node_is_retired_and_its_address_rejoins_as_a_new_node() {
+    let (peers, dirs) = setup("retire", 4);
+    let addrs: Vec<&str> = peers.split(',').collect();
+    let founders = addrs[..3].join(",");
+    let flags = ["--evict", "300", "--retire", "300"];
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &founders, &dirs[i], &flags)).collect();
+    for k in 0..30 {
+        ds[k % 3].write("deposit", "a", 1);
+    }
+    converge(&mut ds, 30, Duration::from_secs(2));
+    drop(ds.pop()); // node 2 is killed, and its disk is lost
+
+    let until = |ds: &mut [Daemon], ok: &dyn Fn(&[Value]) -> bool| {
+        let t0 = Instant::now();
+        loop {
+            let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+            if ok(&s) {
+                return;
+            }
+            let brief: Vec<_> = s.iter().map(|x| [&x["id"], &x["epoch"], &x["out"], &x["peers"]]).collect();
+            assert!(t0.elapsed() < Duration::from_secs(10), "stuck: {:#}", json!(brief));
+            sleep(Duration::from_millis(5));
+        }
+    };
+    let retired = json!([addrs[0], addrs[1], ""]);
+    until(&mut ds, &|s| s.iter().all(|x| x["peers"] == retired && x["out"] == json!([2])));
+
+    let _ = std::fs::remove_dir_all(&dirs[2]);
+    ds.push(Daemon::spawn_args(&[["--listen", addrs[2], "--join", addrs[0]].as_slice(), &flags].concat(), &dirs[2]));
+    until(&mut ds, &|s| s.iter().all(|x| x["peers"].as_array().is_some_and(|p| p.len() == 4)) && s[2]["id"] == 3);
+    ds[2].write("deposit", "b", 5);
+    let done = json!({"a": 130, "b": 105});
+    until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done));
+}
+
 /// The same engine running another application, the key-value register (--app kv): racing cas on
 /// one key pick the same winner everywhere, a partition's tentative outcome is reversed on heal,
 /// a fourth node joins from the register's snapshot, and a bank payload is refused.
