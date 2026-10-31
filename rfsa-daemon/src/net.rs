@@ -210,6 +210,7 @@ mod tests {
             void: Default::default(),
             base: vec![],
             folded: None,
+            fseq: Default::default(),
             store,
             count: 999,
             tips: vec![],

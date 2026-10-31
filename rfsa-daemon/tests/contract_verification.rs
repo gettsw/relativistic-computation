@@ -86,7 +86,9 @@ fn run(sc: &Value) -> Value {
     };
     let bank: BankLedger = serde_json::from_value(sc["accounts"].clone()).unwrap();
     let mut cl = Cluster::new(cx, &bank, total - n);
-    cl.start(&(0..total).map(|i| (i as f64, 25.0 + i as f64)).collect::<Vec<_>>());
+    let join_at = sc["join_at"].as_array().map(|a| a.iter().map(|t| t.as_f64().unwrap()).collect::<Vec<_>>());
+    let starts: Vec<f64> = (0..n).map(|i| i as f64).chain(join_at.unwrap_or_else(|| (n..total).map(|i| i as f64).collect())).collect();
+    cl.start(&starts.iter().map(|&t| (t, 25.0 + t)).collect::<Vec<_>>());
     for w in sc["writes"].as_array().unwrap() {
         let i = w[1].as_u64().unwrap() as usize;
         cl.cx.sim.at(w[0].as_f64().unwrap(), Action::Emit(i, w[2].clone()));
@@ -136,7 +138,7 @@ fn golden_contract() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rfsa_sim/contract_golden.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let golden = golden.as_object().unwrap();
-    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "rejoin-ahead", "settle", "join"] {
+    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "rejoin-ahead", "settle", "stall-revote", "join"] {
         assert!(golden.contains_key(name), "golden file lacks scenario {name}");
     }
     for (name, g) in golden {

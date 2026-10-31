@@ -4,9 +4,13 @@
             SHA-256(json.dumps([author, seq, height, parents, payload], sort_keys=True)), as hex
   refs      every reference to an event, a parent in an event or a tip in a frontier advert, carries
             its [author, seq, height] next to its id (not hashed: the cluster key covers it in
-            transit). A reference is settled if it is void for good (gone) or at or below the
-            checkpoint's greatest key: nothing new can be ordered there, so what it names is folded
-            or void. A settled reference counts as present, so a node keeps no ids beyond its store
+            transit). An author's events fold in seq order (each one descends from the one before),
+            so a node keeps the highest seq it has folded from each author. A reference is settled
+            if its seq is at or below that, or it is void for good (gone): what it names is folded or
+            a no-op. A settled reference counts as present, so a node keeps no ids beyond its store.
+            (Not the checkpoint's greatest key: a node back from an old snapshot writes new events
+            below it.) A node that lost its --data must come back as a new node (--join): it would
+            reuse seqs
   delivery  an event is delivered once each parent is stored here or settled; children wait in
             `pending`. An arriving event that is itself settled is a duplicate or a no-op: dropped
   recovery  a missing parent is fetched by hash after `fetch_after` ms, retried every `rtx` ms,
@@ -16,8 +20,11 @@
   stability j holds e  <=>  e is an ancestor of j's advertised tips (walked once every tip is
             delivered here). Stable entries fold into the state machine's checkpoint in canonical
             order (height, author, id) and leave memory; nothing else is ever pruned. A gone event
-            leaves without waiting: it is a no-op, and references to it are settled anyway. It does
-            not move the checkpoint's greatest key, which only stable events may
+            doesn't hold folding up (it is a no-op, and peers that know it is gone hold no copy, so
+            it may never be stable), and doesn't move the checkpoint's greatest key, which only
+            stable events may. It stays stored until the vote that brought its author back has
+            folded: until every member holds that vote, one may not know the event is gone, and
+            need it
   app       payloads other than votes are operations of a pluggable state machine (core/ledger.py
             StateMachine; the contract scenarios run the bank ledger). Snapshots carry its
             snapshot() bytes and joiners restore() them
@@ -30,7 +37,9 @@
   rejoin    a member that hears from an evicted node sends it a snapshot of its state. The node
             installs it and votes itself back in; members second that vote, and until the decision
             the server and the seconders keep holding events for it. A node that has folded further
-            than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards.
+            than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards, and
+            others' events it held that the snapshot lacks are offered again after it installs (it
+            may have advertised them, and peers may have folded them on the strength of that).
             Its writes past the cut are gone once its vote back in arrives: settled everywhere
   join      a new node knows only a seed's address and has no id. It sends "hello" (its address)
             until it holds a snapshot. Members pass the hello to the sponsor, the lowest-id member,
@@ -40,6 +49,20 @@
             A decision needs a majority of the current members (not of every id ever assigned):
             two decisions in one epoch would each need a majority of the same set, so they share a
             voter, and nobody votes twice in an epoch
+  dead      an epoch is dead once no change can win it any more: every change voted for has a
+            member it needs who voted otherwise, and too few members are left to vote for a new
+            one. Votes are final, so once dead it stays dead, and dead excludes decided. Every node
+            then moves to the next epoch with no change. A member whose vote was not the lowest-id
+            voter's waits DEFER adverts before proposing again, so the same race doesn't repeat.
+            Seconding comes first: a member seconds an open admission or return unless a member it
+            needs has been quiet for QUIET * t_evict (its vote may never come), and an eviction of
+            nodes it also finds silent. Failing that, it votes out the members silent for t_evict,
+            or, if an open vote would evict a member it still hears, votes for no change: else that
+            vote stays open, and holds back the folding of that member's events, for good.
+            The sponsor admits no one while a member is quiet or another vote is open: evictions
+            first, since an admission needs every member's vote. Still open: if a member dies
+            after every other member has seconded a change that needs its vote, that epoch never
+            ends (no vote is final enough to prove it dead)
   addresses peers[j] is node j's address, a string. In the simulator node k's address is str(k),
             so spares must be admitted in index order for ids to match cluster indices
 """
@@ -53,6 +76,8 @@ from .ledger import Ledger
 from .prune import is_stable
 
 HASH = 16  # bytes per event id
+DEFER = 3  # adverts a member waits before proposing again after a dead epoch it didn't lead
+QUIET = 0.25  # of t_evict: a member this long silent may be dying, so changes that need it wait
 
 
 def quorum(n):
@@ -111,6 +136,7 @@ class Node:
         self.peers = [str(j) for j in range(n)]  # peers[j]: node j's address
         self.store = {}                    # id -> event, every delivered event until stable
         self.count = 0                     # events delivered here, stable or not
+        self.fseq = {}                     # author -> highest seq folded here
         self.pending = {}                  # id -> event waiting for parents
         self.waiting = defaultdict(list)   # missing parent id -> waiting child ids
         self.requested = {}                # missing id -> fetch attempts so far
@@ -124,6 +150,7 @@ class Node:
         self.epoch, self.out = 0, set()    # membership changes decided so far; who is evicted
         self.votes = {}                    # epoch -> {voter: vote event}
         self.my_vote = None                # out-set this node voted for in the current epoch
+        self.defer = 0                     # adverts left before it may propose again (dead epochs)
         self.pinned, self.served = set(), {}  # evicted peers sent a snapshot; when
         self.void = {}                     # author -> [[lo, hi, epoch]]: seqs lo < s < hi are no-ops
 
@@ -132,8 +159,8 @@ class Node:
         self.send_to(self.peers[j], kind, msg, size)
 
     def send_to(self, addr, kind, msg, size):
-        cl, dst = self.cl, int(addr)
-        cl.net.send(lambda m: cl.nodes[dst].on_msg(self.i, kind, m), msg, int(self.addr), dst, size, kind)
+        cl, dst, src = self.cl, int(addr), self.i  # the sender's id when it sends, None while joining
+        cl.net.send(lambda m: cl.nodes[dst].on_msg(src, kind, m), msg, int(self.addr), dst, size, kind)
 
     def emit(self, payload):
         self.seq += 1
@@ -150,6 +177,7 @@ class Node:
         if self.i is None:  # still joining: ask again until a snapshot arrives
             self.send_to(self.joining, "hello", self.addr, len(self.addr) + 8)
             return
+        self.defer = max(0, self.defer - 1)
         tips = [[t, *r] for t, r in self.tips.items()]
         for j in range(self.n):
             if j != self.i:
@@ -160,15 +188,33 @@ class Node:
     def members(self):
         return [j for j in range(self.n) if j not in self.out]
 
+    def silent(self, frac=1.0):
+        """Members this node hasn't heard from for longer than frac * t_evict."""
+        if self.cl.t_evict is None:
+            return set()
+        t = self.cl.sim.t
+        return {j for j in self.members() if j != self.i and t - self.heard[j] > frac * self.cl.t_evict}
+
+    def others_voted(self):
+        return any(v != self.i for v in self.votes.get(self.epoch, {}))
+
     def check_members(self):
-        """Vote out peers silent for longer than t_evict, if enough members remain to decide it."""
+        """Second an open change if this node agrees; otherwise vote out peers silent for longer
+        than t_evict, if enough members remain to decide it; otherwise, if an open vote would
+        evict a member this node still hears, vote for no change, so the epoch can end."""
         if self.cl.t_evict is None or self.my_vote is not None or self.i in self.out:
             return
-        t = self.cl.sim.t
-        out = self.out | {j for j in range(self.n) if j != self.i and t - self.heard[j] > self.cl.t_evict}
+        self.tally()
+        if self.my_vote is not None:
+            return
+        out = self.out | self.silent()
         mem = self.members()
-        if out != self.out and len([j for j in mem if j not in out]) >= quorum(len(mem)):
+        if out != self.out and not self.defer and len([j for j in mem if j not in out]) >= quorum(len(mem)):
             self.vote(out)
+            return
+        hears = set(mem) - self.silent(QUIET)
+        if any({j for j, _ in ev.payload["out"]} & hears for ev in self.votes.get(self.epoch, {}).values()):
+            self.vote(self.out)
 
     def vote(self, out, add=()):
         self.my_vote = (frozenset(out), tuple(add))
@@ -190,21 +236,50 @@ class Node:
             if won is not None:
                 self.decide(won, vs)
                 continue
-            back = next((v for v in sorted(keys) if v in self.out and keys[v] == (frozenset(self.out - {v}), ())
-                         or v in mem and keys[v][1] and keys[v][0] == self.out), None)
+            if self.dead(keys, mem):
+                self.die(keys, mem)
+                continue
+            # second: a peer asking back in or the sponsor's admission, unless a member they need has
+            # gone quiet (its vote may never come); or an eviction this node agrees with
+            evict, quiet = self.out | self.silent(), self.silent(QUIET)
+            back = next((v for v in sorted(keys) if (v in self.out and keys[v] == (frozenset(self.out - {v}), ())
+                                                     or v in mem and keys[v][1] and keys[v][0] == self.out)
+                         and not quiet
+                         or v in mem and not keys[v][1] and self.out < keys[v][0] <= evict), None)
             if back is not None and self.my_vote is None and self.i not in self.out:
                 self.vote(*keys[back])
                 continue
             return
+
+    def dead(self, keys, mem):
+        """No change can win this epoch any more: each one voted for needs a member who voted
+        otherwise, and fewer than a quorum of members are left to vote for a new one."""
+        def lost(k):
+            return any(keys.get(j, k) != k for j in mem if j not in k[0])
+        return all(lost(k) for k in keys.values()) and len([j for j in mem if j not in keys]) < quorum(len(mem))
+
+    def die(self, keys, mem):
+        """Move on from a dead epoch with no change. A node asking back in asks again."""
+        self.cl.stats["dead_epochs"] += 1
+        lead = keys[min(v for v in keys if v in mem)] if any(v in mem for v in keys) else None
+        mine, back = self.my_vote, (frozenset(self.out - {self.i}), ())
+        self.votes.pop(self.epoch, None)
+        self.epoch, self.my_vote = self.epoch + 1, None
+        self.defer = DEFER if mine is not None and mine != lead else 0
+        if self.i in self.out and mine == back:
+            self.vote(self.out - {self.i})
 
     def decide(self, key, vs):
         out, add = key
         stay = [v for v in self.members() if v not in out]
         for j in sorted(out - self.out):  # only what every voter had seen from j still counts
             cut = min(dict(vs[v].payload["out"])[j] for v in stay)
-            self.void.setdefault(j, []).append([cut, None, self.epoch])
+            # j's vote back in may be here already, delivered with the votes that put it out
+            back = [later[j].seq for e, later in self.votes.items() if e > self.epoch and j in later]
+            hi = min(back, default=None)
+            self.void.setdefault(j, []).append([cut, hi, self.epoch])
             for eid, ent in list(self.ledger.live.items()):
-                if ent[1] == j and self.store[eid].seq > cut:
+                if ent[1] == j and cut < self.store[eid].seq and (hi is None or self.store[eid].seq < hi):
                     self.ledger.void(eid)
         for a in add:  # the same order everywhere, so the same id everywhere
             if a not in self.peers:
@@ -228,7 +303,9 @@ class Node:
         sponsor = min(self.members())
         if sponsor != self.i:
             self.send(sponsor, "hello", addr, len(addr) + 8)
-        elif self.my_vote is None:  # busy with another change this epoch: the newcomer asks again
+        # busy with another change this epoch, or a member is silent (evictions first: admitting
+        # needs every member's vote): the newcomer asks again
+        elif self.my_vote is None and not self.defer and not self.others_voted() and not self.silent(QUIET):
             self.vote(self.out, [addr])
 
     def is_void(self, ev):
@@ -240,10 +317,10 @@ class Node:
         return any(lo < seq and hi is not None and seq < hi for lo, hi, _ in self.void.get(author, []))
 
     def settled(self, eid, ref):
-        """ref = [author, seq, height] of event eid: gone, or at or below the checkpoint's greatest
-        key, so it is folded or void. Nothing it names is still to apply."""
-        a, s, h = ref
-        return self.gone(a, s) or (h, a, eid) <= self.ledger.folded
+        """ref = [author, seq, height] of event eid: gone, or folded here (or folded past, as a
+        no-op). Nothing it names is still to apply."""
+        a, s, _ = ref
+        return self.gone(a, s) or s <= self.fseq.get(a, 0)
 
     def has(self, eid, ref):
         return eid in self.store or ref is not None and self.settled(eid, ref)
@@ -271,7 +348,8 @@ class Node:
         self.cl.stats["snapshots"] += 1
         snap = dict(epoch=self.epoch, out=sorted(self.out), peers=list(self.peers),
                     void={a: [list(g) for g in gs] for a, gs in self.void.items()},
-                    base=self.ledger.base.snapshot(), folded=self.ledger.folded, store=list(self.store.values()),
+                    base=self.ledger.base.snapshot(), folded=self.ledger.folded, fseq=dict(self.fseq),
+                    store=list(self.store.values()),
                     count=self.count, tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
         size = sum(e.size() for e in snap["store"]) + self.ledger.base.wire_size() + 8
         self.send(j, "snapshot", snap, size)
@@ -290,7 +368,11 @@ class Node:
         self.vote(self.out - {self.i})
 
     def install(self, snap):
+        """Take a member's state. Others' events this node held that the snapshot lacks are offered
+        again afterwards: it may have advertised them already, and peers may have folded them since.
+        Its own writes the snapshot lacks are past its cut: void, and gone once it is back."""
         self.cl.stats["installs"] += 1
+        held = sorted([*self.store.values(), *self.pending.values()], key=lambda e: (e.height, e.author, e.id))
         self.peers, self.n = list(snap["peers"]), len(snap["peers"])
         self.epoch, self.out = snap["epoch"], set(snap["out"])
         self.void = {a: [list(g) for g in gs] for a, gs in snap["void"].items()}
@@ -299,7 +381,7 @@ class Node:
             self.cl.stats["kept_checkpoint"] += 1
         else:
             self.ledger.base.restore(snap["base"])
-            self.ledger.folded = snap["folded"]
+            self.ledger.folded, self.fseq = snap["folded"], dict(snap["fseq"])
         self.ledger.live, self.store, self.votes = {}, {}, {}
         for ev in snap["store"]:
             if ev.payload.get("op") == "evict":
@@ -315,6 +397,18 @@ class Node:
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
         self.known = [set() for _ in range(self.n)]
         self.my_vote, self.pinned, self.heard = None, set(), [self.cl.sim.t] * self.n
+        self.defer = 0
+        for ev in held:
+            if (ev.author != self.i and ev.id not in self.store and ev.id not in self.pending
+                    and not self.settled(ev.id, ev.ref())):
+                self.cl.stats["kept_events"] += 1
+                missing = self.missing(ev)
+                if missing:
+                    self.pending[ev.id] = ev
+                    for p in missing:
+                        self.waiting[p].append(ev.id)
+                else:
+                    self.deliver(ev)
 
     # --- receiving
     def on_msg(self, src, kind, m):
@@ -465,20 +559,31 @@ class Node:
             return
         out = (self.out if self.my_vote is None else self.out & self.my_vote[0]) - self.pinned
         pending = [dict(v.payload["out"]) for v in self.votes.get(self.epoch, {}).values()]
+        passed = []  # gone entries skipped on the way: they leave once every member knows they are gone
         for ent in sorted(self.ledger.live.values()):
             eid = ent[2]
             ev = self.store[eid]
             if self.gone(ev.author, ev.seq):
-                self.ledger.drop(eid)
+                passed.append(eid)
+                continue
             # a pending vote that hasn't seen ev may still make it void
-            elif not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
+            if not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
                 break
-            else:
-                self.ledger.fold(eid)
-                self.cl.stats["fold_lag_h"].append(self.max_h - ent[0])  # how far behind the frontier
+            self.ledger.fold(eid)
+            self.fseq[ev.author] = ev.seq  # in seq order: each of an author's events descends from the last
+            self.cl.stats["fold_lag_h"].append(self.max_h - ent[0])  # how far behind the frontier
             for k in self.known:
                 k.discard(eid)
             del self.store[eid]
+        back = {(e.author, e.seq) for e in self.store.values() if e.payload.get("op") == "evict"}
+        for eid in passed:
+            ev = self.store[eid]
+            hi = next(h for lo, h, _ in self.void[ev.author] if h is not None and lo < ev.seq < h)
+            if (ev.author, hi) not in back:  # the vote that brought its author back is folded: stable
+                self.ledger.drop(eid)
+                for k in self.known:
+                    k.discard(eid)
+                del self.store[eid]
         for eid in sorted(self.pending):
             ev = self.pending[eid]
             if self.settled(eid, ev.ref()):

@@ -26,7 +26,7 @@ in `contract_golden.json`, and the sizes include that work.
 |---|---|---|---|---|
 | 0 | Merge PR #3 (authentication) | now | — | yes |
 | 8 | Seen-id set grows forever | **done**: references carry keys, no id set | M | yes: it fails a multi-day soak |
-| 2 | Membership rounds can stall | **fix now** | M | yes |
+| 2 | Membership rounds can stall | **mostly done**: dead epochs; a death mid-vote still hangs | M | yes |
 | 3 | Departed nodes never leave `peers` | **fix the leak now**, keep the entry | S–M | yes |
 | 7 | Answers can change | **fix now** (client API), accept the behaviour | M | yes |
 | 1 | No encryption | **accept** on a trusted net, document it; native encryption later | S now | no |
@@ -84,39 +84,62 @@ nothing new can be ordered. A settled reference counts as present without being 
 - **Cost:** no rolling upgrade from v0.3, because the wire format and `state.json` changed.
 - **Still to see:** flat RSS and `state.json` size in the soak test (item 4).
 
-## 2. Membership rounds can stall (fix now)
+## 2. Membership rounds can stall (mostly done)
 
-**Why it blocks.** If one member votes to add a node and another votes to evict one in the same
-epoch, neither change can be decided (every staying member must vote the same `(out, add)`), and
-no later change can happen either. Writes keep working, but with `--evict` on, a node that dies
-afterwards can never be voted out, so finality stops and memory grows until it returns. On a
-3–7 node cluster an operator adding a node while another flaps is a realistic way to get there.
+**Done: dead epochs.** A vote is final, and a change is decided once every member it keeps votes
+for it. So an epoch is **dead** once no change can win it any more: every change voted for needs a
+member who voted otherwise, and fewer than a quorum of members are left to vote for anything new.
 
-**Approach.** Votes are DAG events, so every node sees the same votes in the same canonical
-order. Use that, rather than a timer:
+- **Safe.** That condition only grows as votes arrive, and it can't hold for an epoch some node
+  decided, since that needs every voter it counted to have voted the same. Every node that sees a
+  dead epoch moves to the next one with no change.
+- **Live.** A member whose vote wasn't the lowest-id voter's waits 3 adverts before proposing
+  again, so the same race doesn't repeat.
+- **Fewer races to begin with:**
+  - a member seconds an open change it agrees with before proposing its own, including an
+    eviction of nodes it also finds silent;
+  - it won't second an admission or a return while a member that change needs has gone quiet
+    (a quarter of `--evict`);
+  - the sponsor admits no one while a member is quiet: evictions first;
+  - a member that still hears a node an open eviction names votes for no change. Without that,
+    the vote stayed open, and held back folding of that node's events, for good. The clock-fault
+    gate hit this.
+- **Checks:**
+  - contract scenario `stall-revote`: two dead epochs, then the eviction, then the admission.
+    Before this change, node 3 was never admitted.
+  - `test_membership_races.py`: 20 seeds of random joins, temporary cuts and one permanent
+    death under load.
+  - `clock_chaos --gate`, seeds 1–6.
 
-- A member's **latest vote in an epoch replaces its earlier ones.** The decision rule is unchanged
-  and is applied to latest votes.
-- When a member sees a vote in its epoch for a different change, it **re-votes for the proposal of
-  the lowest-id member that has voted** in that epoch. A member votes again only when that
-  lowest-id voter changes, so each member re-votes at most n−1 times per epoch, and all members
-  converge once they have seen the same votes.
-- The change that lost is not lost: whoever proposed it proposes it again in the next epoch (an
-  evict is re-proposed while the node stays silent; a join stays queued with its sponsor).
-- **Safety argument to write down and check:** two decisions in one epoch still need a majority of
-  the same member set, so they share a voter, and a voter's latest vote is one vote. Deciding on
-  the canonical order means every node decides the same thing at the same point.
+**Bugs this turned up, fixed with it:**
+- **A rejoining node lost events it had advertised.** Installing a second, older snapshot wiped
+  events it had already delivered and advertised, and peers had folded them on the strength of
+  that advert, so it could never get them back. It now offers others' events it held again after
+  installing.
+- **Item 8's settled rule was wrong for returning nodes.** "Nothing new is ordered at or below the
+  checkpoint" doesn't hold for a node back from an old snapshot: its first vote sits below
+  others' checkpoints. One gate run diverged because of it. References now settle by author: the
+  highest seq folded from each author, which is exact because an author's events fold in seq
+  order.
+- **Voided events left the store too early.** A gone event left before every member knew it was
+  gone, and a lagging member then waited for it forever. It now waits until the vote that brought
+  its author back has folded.
+- **A gap could stay open for good.** When a node's vote to come back arrived in the same batch as
+  the votes that evicted it, its void gap never closed, and its later writes stayed void on that
+  node: a divergence, found by the gate.
+- **The simulator read a message's sender id on arrival, not on sending.** Rust was right.
 
-HANDOFF.md suggested a timeout instead. The re-vote rule above needs no clock, which matches the
-rest of the design (RESULTS.md section 14). If the simulator shows it flapping, fall back to the
-timeout.
+**Still open: a member dies mid-vote.** It dies after every other member has voted for a change
+that needs its vote, so the epoch can't be shown dead. The dead member may even have decided that
+change before dying, so the survivors can't safely move on by any rule that only looks at the
+votes cast. Membership then stops changing; writes and finality keep working, unless the dead
+node's own events are what's waiting. `test_membership_races.py` xfails exactly this case (5 of 20
+seeds, with a death in the middle of heavy churn).
 
-**Done when:**
-- a contract scenario (`stall-revote`) has one member vote add and another vote evict in the same
-  epoch, and both changes are decided, in two consecutive epochs, on every node;
-- a randomized simulator test (many seeds, random joins, evictions and partitions) never leaves an
-  epoch undecided for more than a few heartbeats after the network is calm;
-- README's "that round stalls" sentence is deleted.
+The fix is a quorum-based membership protocol, Paxos-style: the proposer fixes the change,
+including each evicted node's cut, and a quorum decides it. That replaces the all-members rule.
+Size L. It belongs before the soak test only if the soak shows that deaths during membership
+changes are realistic for 3–7 nodes; churn is low there, so this stays a known limit for now.
 
 ## 3. Departed nodes stay in `peers` (fix the leak, keep the entry)
 
@@ -276,7 +299,7 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 
 - [x] PR #3 merged
 - [x] 8: no seen-id set; `settle` scenario
-- [ ] 2: stall-free membership; `stall-revote` scenario
+- [x] 2: dead epochs; `stall-revote` scenario (a death mid-vote still hangs: quorum protocol, later)
 - [ ] 3: retire departed nodes; `retire` scenario
 - [ ] 7: `status`, change and final events, client `final()`
 - [ ] 1: README "Deploying" section (WireGuard, what HMAC covers)

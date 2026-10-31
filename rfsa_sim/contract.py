@@ -10,7 +10,7 @@ Driver semantics (what a port needs besides the three core modules):
   clock    ms; the event queue runs ties in scheduling order (core/transport.Sim). Node timers
            are scheduled first, then writes in input order.
   timers   node i first advertises at t = i and first compacts at t = 25 + i, then every
-           `hb` and every 50 ms respectively
+           `hb` and every 50 ms respectively. A spare's i is its join_at time instead, if given
   network  a message from i to j arrives delay[i][j] ms after it is sent, unless it is cut
            (cut = [start, end, side]: links crossing `side` are blocked for start <= t < end) or
            matches a drop rule [kind, src, dst, nth] (the nth such message on that link, from 0)
@@ -18,6 +18,7 @@ Driver semantics (what a port needs besides the three core modules):
   t_evict  optional, passed to Cluster (eviction off when absent)
   spares   optional: that many extra nodes (indices n, n+1, ...) start outside the cluster and ask
            node 0 to join; their timers follow the same rule as members'. Delay matrices cover them
+  join_at  optional: for each spare, when its timers start (so when it first asks)
   log      every send: [t, kind, src, dst, bytes, body, fate]; body is the event id (event,
            fetch_reply), the requested id (fetch), the tip list (frontier, sync) or the id list
            (sync_reply), [epoch, checkpoint] (snapshot), the address (hello); fate is "ok", "cut"
@@ -75,8 +76,8 @@ SCENARIOS = {
         cut=[100, 405, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
         writes=[[20, 1, _w("deposit", 10)], [200, 2, _w("withdraw_if", 50)], [300, 2, _w("deposit", 3)],
                 [405, 2, _w("withdraw", 5)], [600, 0, _w("withdraw_if", 30)], [700, 2, _w("deposit", 1)]]),
-    # rejoin-ahead with more writes and losses: copies of folded events arrive late and are dropped,
-    # and node 2's voided writes, cited by events here and gone once it is back, count as present
+    # rejoin-ahead with more writes and losses: node 2's voided writes, cited by events here and gone
+    # once it is back, count as present, and pending events that settle are dropped
     "settle": dict(
         n=3, accounts={"acct": 100}, delay=[[0, 5, 5], [5, 0, 5], [10, 30, 0]],
         drops=[["frontier", 2, 0, 1], ["event", 0, 2, 1], ["fetch_reply", 1, 2, 1]],
@@ -86,6 +87,17 @@ SCENARIOS = {
                 [300, 2, _w("deposit", 3)], [317, 1, _w("deposit", 25)], [405, 2, _w("withdraw", 5)],
                 [407, 2, _w("deposit", 39)], [520, 0, _w("withdraw_if", 25)], [600, 0, _w("withdraw_if", 30)],
                 [700, 2, _w("deposit", 1)]]),
+    # node 2 goes silent for good. Its last advert reaches node 0, the sponsor, late, so node 1 votes it
+    # out just as node 0 votes to admit node 3, which asks at 390. Neither change can win, so the epoch
+    # dies, and the same race kills the next one. Then node 0 finds node 2 quiet too and admits no
+    # one: the eviction wins epoch 2 (node 1 deferred, then node 0 seconded) and the admission epoch
+    # 3. Before dead epochs, epoch 0 stalled for good and node 3 was never admitted
+    "stall-revote": dict(
+        n=3, spares=1, join_at=[390], accounts={"acct": 100},
+        delay=[[0, 10, 5, 5], [5, 0, 5, 5], [330, 5, 0, 5], [5, 5, 5, 0]],
+        drops=[], cut=[100, 3000, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
+        writes=[[20, 0, _w("deposit", 10)], [150, 1, _w("withdraw_if", 50)], [160, 2, _w("deposit", 5)],
+                [1000, 3, _w("withdraw_if", 40)], [1010, 1, _w("deposit", 7)]]),
     "join": dict(  # node 3 asks node 0 to join while 1 and 2 write; admitted by vote, starts from a snapshot
         n=3, spares=1, accounts={"acct": 100}, delay=_delay(4, 5, 7), drops=[], cut=None,
         hb=50, rtx=200, fetch_after=10, until=1200,
@@ -129,7 +141,8 @@ def run(sc):
 
     cl = Cluster(n, sim, ScriptNet(sim, sc, log), BankLedger(sc["accounts"]), sc["fetch_after"], sc["rtx"], hook,
                  sc.get("t_evict"), sc.get("spares", 0))
-    cl.start(sc["hb"], [(i, 25 + i) for i in range(total)])
+    starts = list(range(n)) + sc.get("join_at", list(range(n, total)))
+    cl.start(sc["hb"], [(t, 25 + t) for t in starts])
     for t, i, payload in sc["writes"]:
         sim.at(t, lambda i=i, payload=payload: cl.nodes[i].emit(payload))
     sim.run(sc["until"])
