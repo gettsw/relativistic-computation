@@ -30,8 +30,13 @@
 //!                                        "delivered" (a count), "epoch", "out", "id" (null while
 //!                                        joining),
 //!                                        "peers"}
+//!   {"cmd":"status","id":ID}       -> {"stage": "tentative" | "final" | "voided" | "unknown",
+//!                                        "applied": bool (null for a vote)}: what became of a
+//!                                        write. "final" is kept for the last 10,000 folded
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
-//!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
+//!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery,
+//!                                     {"final": id, "applied"} as each event folds, and
+//!                                     {"changed": id, "applied"} when a tentative outcome flips
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
 //! State is checkpointed to <data>/state.json every --checkpoint ms; between checkpoints every
 //! delivered event goes to <data>/events.log, on disk before each frontier advert (see wal.rs).
@@ -230,6 +235,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
         net: Box::new(net),
         stats: Stats::default(),
         hook: Box::new(|_, _| {}), // replay below must not re-log or re-announce
+        notice: Box::new(|_| {}),
         n: node.n,
         fetch_after: cfg.fetch_after,
         rtx: cfg.rtx,
@@ -246,10 +252,12 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     }
     let log = Rc::new(RefCell::new(log));
     let hook_log = log.clone();
+    let notices = events.clone();
     cx.hook = Box::new(move |_, ev| {
         hook_log.borrow_mut().append(ev);
         let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
     });
+    cx.notice = Box::new(move |n| drop(notices.send(n.to_string())));
     node.resume(&mut cx);
     cx.sim.at(0.0, Action::Advertise(node.i));
     cx.sim.at(25.0, Action::Compact(node.i));
@@ -376,6 +384,10 @@ fn command<S: StateMachine>(
         Some("write") => match op_payload(&c["payload"], &node.ledger.base) {
             Ok(p) => json!({"id": node.emit(p, cx)}),
             Err(e) => json!({"error": e}),
+        },
+        Some("status") => match c["id"].as_str() {
+            Some(id) => node.status(id),
+            None => json!({"error": "status needs an event id"}),
         },
         Some("state") => {
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();

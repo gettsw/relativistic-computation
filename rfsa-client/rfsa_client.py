@@ -1,10 +1,11 @@
 r"""Async client for rfsa-daemon's local socket (JSON lines, one reply per command).
 
     async with await Client.connect("/path/to/data/rfsa.sock") as c:   # or r"\\.\pipe\rfsa-7000"
-        eid = await c.write("deposit", "a", 5)
-        print((await c.state())["state"])
-        async for msg in await c.updates():   # {"event": {...}} per delivery, {"lagged": n} if behind
-            ...
+        eid = await c.write("withdraw_if", "a", 5)
+        print((await c.status(eid))["applied"])  # tentative: may still change
+        print(await c.final(eid))                # True/False once every member has it; Voided if cancelled
+        async for msg in await c.updates():      # {"event": ...}, {"final": id, "applied": ...},
+            ...                                  # {"changed": id, "applied": ...}, {"lagged": n}
 """
 import asyncio
 import json
@@ -12,6 +13,10 @@ import json
 
 class RfsaError(Exception):
     """The daemon rejected a command."""
+
+
+class Voided(RfsaError):
+    """The write was cancelled: its node was voted out before the others had it, so it has no effect."""
 
 
 async def _open(path):
@@ -53,6 +58,24 @@ class Client:
 
     async def state(self):
         return await self._call(cmd="state")
+
+    async def status(self, eid):
+        """What became of a write here: {"stage": "tentative" | "final" | "voided" | "unknown",
+        "applied": bool}. A tentative outcome can still change; a final one can't."""
+        return await self._call(cmd="status", id=eid)
+
+    async def final(self, eid, timeout=30.0, poll=0.01):
+        """Wait until the write is final; return whether it took effect. Raises Voided if it was
+        cancelled, and TimeoutError if it isn't final in time (a member is unreachable, say)."""
+        async def wait():
+            while True:
+                s = await self.status(eid)
+                if s["stage"] == "final":
+                    return s["applied"]
+                if s["stage"] == "voided":
+                    raise Voided(eid)
+                await asyncio.sleep(poll)
+        return await asyncio.wait_for(wait(), timeout)
 
     async def block(self, peers):
         """Partition this node from `peers` (node ids); [] heals."""

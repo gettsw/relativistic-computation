@@ -1,6 +1,6 @@
 //! A state machine's checkpoint (every stable operation applied) plus the unstable operations,
 //! replayed on a copy in canonical order (height, author, id) for the tentative state.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,9 @@ pub type Entry<O> = (u64, usize, String, Option<O>);
 /// An entry's place in the canonical order: (height, author, id).
 pub type Key = (u64, usize, String);
 
+/// How many folded entries' outcomes are kept for `status`.
+const FINALS: usize = 10_000;
+
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Ledger<S: StateMachine> {
@@ -21,11 +24,14 @@ pub struct Ledger<S: StateMachine> {
     pub live: HashMap<String, Entry<S::Operation>>,
     #[serde(default)]
     pub folded: Option<Key>, // the greatest key in the checkpoint
+    // ponytail: the last FINALS folded outcomes, searched linearly; older ids answer "unknown"
+    #[serde(default)]
+    finals: VecDeque<(String, Option<bool>)>, // id -> applied (None: a vote, or void)
 }
 
 impl<S: StateMachine> Ledger<S> {
     pub fn new(base: S) -> Self {
-        Ledger { base, live: HashMap::new(), folded: None }
+        Ledger { base, live: HashMap::new(), folded: None, finals: VecDeque::new() }
     }
 
     pub fn add(&mut self, ev: &CausalEvent) {
@@ -44,15 +50,37 @@ impl<S: StateMachine> Ledger<S> {
     pub fn fold(&mut self, eid: &str) {
         let ent = self.live.remove(eid).expect("fold of unknown entry");
         self.folded = self.folded.take().max(Some((ent.0, ent.1, ent.2.clone())));
-        if let Some(op) = &ent.3 {
-            let _ = self.base.apply(op); // Err: a no-op on every replica
+        let applied = ent.3.as_ref().map(|op| self.base.apply(op).is_ok()); // Err: a no-op everywhere
+        self.remember(ent.2, applied);
+    }
+
+    pub fn remember(&mut self, id: String, applied: Option<bool>) {
+        self.finals.push_back((id, applied));
+        if self.finals.len() > FINALS {
+            self.finals.pop_front();
         }
+    }
+
+    /// A folded entry's outcome, if it is among the last FINALS: Some(applied), None for a vote or
+    /// a voided write.
+    pub fn final_outcome(&self, id: &str) -> Option<Option<bool>> {
+        self.finals.iter().rev().find(|f| f.0 == id).map(|f| f.1)
+    }
+
+    /// Whether each unstable operation applies, replayed in canonical order (votes and voided
+    /// writes left out).
+    pub fn outcomes(&self) -> HashMap<String, bool> {
+        let mut s = self.base.clone();
+        let ops = self.sorted().into_iter().filter_map(|e| Some((&e.2, e.3.as_ref()?)));
+        ops.map(|(id, op)| (id.clone(), s.apply(op).is_ok())).collect()
     }
 
     /// Remove a no-op entry out of order (a gone event): it changes nothing, and it must not move
     /// `folded`, which only stable entries may.
     pub fn drop(&mut self, eid: &str) {
-        self.live.remove(eid);
+        if self.live.remove(eid).is_some() {
+            self.remember(eid.to_string(), None);
+        }
     }
 
     fn sorted(&self) -> Vec<&Entry<S::Operation>> {
