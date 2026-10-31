@@ -49,6 +49,12 @@ impl<S: StateMachine> Ledger<S> {
         }
     }
 
+    /// Remove a no-op entry out of order (a gone event): it changes nothing, and it must not move
+    /// `folded`, which only stable entries may.
+    pub fn drop(&mut self, eid: &str) {
+        self.live.remove(eid);
+    }
+
     fn sorted(&self) -> Vec<&Entry<S::Operation>> {
         let mut v: Vec<_> = self.live.values().collect();
         v.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));

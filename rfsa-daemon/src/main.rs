@@ -24,15 +24,14 @@
 //!                                     {"op":"deposit","acct":"a","amt":5} (bank),
 //!                                     {"op":"cas","key":"k","expect":null,"val":"v"} (kv)
 //!   {"cmd":"state"}                -> {"state" (tentative), "checkpoint" (stable), "tips",
-//!                                        "delivered", "epoch", "out", "id" (null while joining),
+//!                                        "delivered" (a count), "epoch", "out", "id" (null while
+//!                                        joining),
 //!                                        "peers"}
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
 //! State is checkpointed to <data>/state.json every --checkpoint ms; between checkpoints every
 //! delivered event goes to <data>/events.log, on disk before each frontier advert (see wal.rs).
-// ponytail: each checkpoint rewrites the whole node, including the ever-growing delivered-id set;
-// fold that set into the log too if state.json gets large enough for the rewrite to stall the loop.
 mod ingress;
 mod wal;
 
@@ -373,7 +372,7 @@ fn command<S: StateMachine>(
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
             tips.sort();
             json!({"state": node.state(), "checkpoint": node.ledger.base, "tips": tips,
-                   "delivered": node.delivered.len(), "epoch": node.epoch, "out": node.out,
+                   "delivered": node.count, "epoch": node.epoch, "out": node.out,
                    "id": node.joining.is_none().then_some(node.i), "peers": node.peers})
         }
         Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {

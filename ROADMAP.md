@@ -25,7 +25,7 @@ in `contract_golden.json`, and the sizes include that work.
 | # | Item | Decision | Size | Blocks the milestone? |
 |---|---|---|---|---|
 | 0 | Merge PR #3 (authentication) | now | — | yes |
-| 8 | Seen-id set grows forever | **fix now** | M | yes: it fails a multi-day soak |
+| 8 | Seen-id set grows forever | **done**: references carry keys, no id set | M | yes: it fails a multi-day soak |
 | 2 | Membership rounds can stall | **fix now** | M | yes |
 | 3 | Departed nodes never leave `peers` | **fix the leak now**, keep the entry | S–M | yes |
 | 7 | Answers can change | **fix now** (client API), accept the behaviour | M | yes |
@@ -52,33 +52,37 @@ An id is 32 hex characters, so about 70 bytes in memory and about 35 bytes of JS
 writes/s that is 17 million ids a day: roughly **1.2 GB of RAM a day, and about 600 MB added to
 every snapshot and checkpoint each day.** A multi-day soak would fail on this alone.
 
-**Approach.** The set exists to drop late duplicates and to tell whether a parent is present.
-Neither needs ids of events folded long ago:
+**Done** (the plan below replaced a first attempt that the simulator rejected).
 
-1. **Duplicates.** Folding happens in canonical order, so every event whose canonical key is at or
-   below `ledger.folded` (the greatest key folded, added in the rejoin fix) is folded or void. An
-   arriving event at or below that key is a duplicate and is dropped by comparing keys, not by
-   looking it up.
-2. **Parents.** Keep the ids of folded events for a window of `W` heights below the folded
-   watermark, and forget older ones. A new event cites its author's frontier tips, and every member
-   holds every folded event, so under any load a cited parent is recent. The design question to
-   settle in the simulator first: can an event cite a folded parent more than `W` heights old (an
-   idle author, a node returning from a long pause)? If so, the rule is that an unknown parent
-   below the watermark counts as present, which needs the child to carry its parents' heights, or
-   a lower bound on them.
-3. **Stop shipping the set.** Snapshots carry the window only. `state` stops returning
-   `delivered` by default (behind a flag for tests).
-4. Section 9 of RESULTS.md is the warning: forgetting history before it is stable stalled
-   compaction for good. This plan forgets only folded ids, which is the "prune only stable events"
-   rule that section ends with.
+The first approach kept ids for a window and then forgot them. The clock-fault gate (`clock_chaos`)
+found four ways it went wrong, all around evicted nodes' voided writes. In each, a node could no
+longer tell a parent it had forgotten from one it had never received. Some runs stopped folding,
+and in others events waited for a parent forever.
 
-**Done when:**
-- a simulator run of 1 hour at 300 writes/s holds the seen-id set flat after warm-up;
-- a new contract scenario (`late-duplicate`) delivers a duplicate and a child of a forgotten parent
-  after the window has moved, and the golden file matches in Rust;
-- `clock_chaos --gate` and the existing contract scenarios still pass (pauses and rejoins are where
-  old parents come back);
-- RSS and `state.json` size stay flat in the soak test (item 4).
+**What shipped: references carry keys.** Each reference to an event carries `[author, seq, height]`
+beside its id: the parents inside an event, and the tips in a frontier advert. That is about 12
+bytes per reference, and it is not part of the hash, so event ids are unchanged. A reference is
+*settled* if its event is void for good, or at or below the checkpoint's greatest key, where
+nothing new can be ordered. A settled reference counts as present without being fetched. So:
+
+- the `delivered` set is gone; a node holds no ids beyond its unstable store;
+- an arriving event that is itself settled is a duplicate or a no-op, and is dropped;
+- snapshots and `state.json` carry no id list;
+- void-for-good events leave the store without waiting for stability, but they don't move the
+  checkpoint's greatest key, which only stable events may;
+- `state` reports `delivered` as a count.
+
+**Checks:**
+- `rfsa_sim/tests/test_settled.py`: a minute at 200 writes/s with 5% loss leaves every node with
+  an empty store; a late copy of a folded event is dropped; an event citing long-folded parents is
+  delivered without fetching them.
+- Contract scenario `settle`: late copies of folded events and voided writes, gone once their
+  author is back. The golden file matches in Rust. In the other scenarios only the wire bytes
+  change, plus one wasted sync that evict-rejoin no longer sends.
+- `clock_chaos --gate` passes on seeds 1–6, and `jitter_test --gate` gives the same latencies as
+  before.
+- **Cost:** no rolling upgrade from v0.3, because the wire format and `state.json` changed.
+- **Still to see:** flat RSS and `state.json` size in the soak test (item 4).
 
 ## 2. Membership rounds can stall (fix now)
 
@@ -270,8 +274,8 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 
 ## Milestone checklist
 
-- [ ] PR #3 merged
-- [ ] 8: seen-id set bounded; `late-duplicate` scenario
+- [x] PR #3 merged
+- [x] 8: no seen-id set; `settle` scenario
 - [ ] 2: stall-free membership; `stall-revote` scenario
 - [ ] 3: retire departed nodes; `retire` scenario
 - [ ] 7: `status`, change and final events, client `final()`

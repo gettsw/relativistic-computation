@@ -310,9 +310,13 @@ def run_dag(n, scen, work, duration, heal, seed, fault, victim, warm=WARM, hb=50
     sim, rng = Sim(), random.Random(seed + 3)
     net = Transport(sim, random.Random(seed + 2), **CALM)
     clocks = [Clock(sim) for _ in range(n)]
-    events, tentative = {}, {}
-    cl = Cluster(n, sim, net, BankLedger(ACCOUNTS), fetch_after, rtx, lambda i, ev: events.setdefault(ev.id, ev),
-                 t_evict)
+    events, tentative, seen = {}, {}, [set() for _ in range(n)]  # seen[i]: ids node i delivered, forgotten or not
+
+    def hook(i, ev):
+        events.setdefault(ev.id, ev)
+        seen[i].add(ev.id)
+
+    cl = Cluster(n, sim, net, BankLedger(ACCOUNTS), fetch_after, rtx, hook, t_evict)
     folds, bad = [None] * n, [0]
 
     def every(c, dt, fn):
@@ -321,6 +325,19 @@ def run_dag(n, scen, work, duration, heal, seed, fault, victim, warm=WARM, hb=50
 
     for i, (nd, c) in enumerate(zip(cl.nodes, clocks)):
         nd.cl = View(cl, c)
+
+        def send(j, kind, msg, size, i=i, send=nd.send):
+            if kind == "snapshot":  # what the server had seen: the installer has that, as delivered did
+                msg = dict(msg, seen=set(seen[i]))
+            send(j, kind, msg, size)
+
+        def install(snap, i=i, nd=nd, install=nd.install):
+            mine = nd.ledger.folded > snap["folded"]  # it keeps its own checkpoint, and what is in it
+            kept = {x for x in seen[i] if mine and (events[x].height, events[x].author, x) <= nd.ledger.folded}
+            seen[i] = snap["seen"] | kept
+            install(snap)
+
+        nd.send, nd.install = send, install
         on_clock(nd, c)
         fold = nd.ledger.fold
 
@@ -362,7 +379,9 @@ def run_dag(n, scen, work, duration, heal, seed, fault, victim, warm=WARM, hb=50
     while settle is None and t < warm + duration + heal:  # until every replica holds and has folded everything
         t += 250.0
         sim.run(t)
-        if all(not nd.ledger.live and nd.delivered == nodes[0].delivered for nd in nodes):
+        # the same events everywhere, voided ones aside: a node may count one present without applying it
+        held_ = [{x for x in s if not nodes[0].is_void(events[x])} for s in seen]
+        if all(not nd.ledger.live and held_[i] == held_[0] for i, nd in enumerate(nodes)):
             settle = t - warm - duration
     # events still waiting for parents once everything is folded: a fetch loop that never ends
     orphans = sum(len(nd.pending) for nd in nodes)
@@ -377,12 +396,12 @@ def run_dag(n, scen, work, duration, heal, seed, fault, victim, warm=WARM, hb=50
     converged = all(nd.balances() == oracle and nd.ledger.base == ref.ledger.base for nd in nodes)
     writes = {e.payload["id"] for e in events.values() if e.payload.get("op") != "evict"}
     kept = {e.payload["id"] for e in events.values() if e.id not in voided and e.payload.get("op") != "evict"}
-    held = all(all(e.id in nd.delivered for nd in nodes) for e in events.values() if e.id not in voided)
+    held = all(all(e.id in s for s in seen) for e in events.values() if e.id not in voided)
     return dict(system="v0.3", victim=victim, ok=converged and held, bad_folds=bad[0],
                 lost=len(work) - len(writes), refused=refused[0], voided=len(writes - kept),
                 reversed=sum(final[k] != v for k, v in tentative.items() if k in final),
                 epochs=max(nd.epoch for nd in nodes), settle=settle, orphans=orphans,
-                refetching=sum(len(nd.requested) for nd in nodes))
+                refetching=sum(len(nd.requested) for nd in nodes), ids=max(len(nd.store) + len(nd.pending) for nd in nodes))
 
 
 # ------------------------------------------------------------------------------- driver
@@ -410,9 +429,11 @@ def check(rows):
         what = f"{r['net']} / {r['fault']} / {r['system']}"
         if not r["ok"]:
             bad.append(f"{what}: replicas diverged")
-        if r["system"] == "v0.3" and (r["bad_folds"] or r["lost"] or r["settle"] is None or r["orphans"]):
+        if r["system"] == "v0.3" and (r["bad_folds"] or r["lost"] or r["settle"] is None or r["orphans"]
+                                      or r["refetching"]):
             bad.append(f"{what}: checkpoint went backwards {r['bad_folds']} times, {r['lost']} writes lost, "
-                       f"settled after the heal: {r['settle']}, {r['orphans']} events stuck pending")
+                       f"settled after the heal: {r['settle']}, {r['orphans']} events stuck pending, "
+                       f"{r['refetching']} ids fetched forever")
         if r["system"] == "raft-index" and r["stale"]:
             bad.append(f"{what}: {r['stale']} stale reads without any clock in the read path")
         if r["system"] == "raft-lease" and r["fault"] not in LEASE_UNSAFE and r["stale"]:
@@ -431,11 +452,11 @@ def main():
     a = ap.parse_args()
     rows = run_all(a.faults, seed=a.seed)
     print(f"{'net':6} {'fault':32} {'system':10} {'ok':>5}  raft: stale reads, unanswered, elections | "
-          f"v0.3: checkpoint backwards, lost, refused, voided, reversed, membership changes, settle ms, orphans")
+          f"v0.3: checkpoint backwards, lost, refused, voided, reversed, membership changes, settle ms, orphans, events held")
     for r in rows:
         if r["system"] == "v0.3":
             tail = f"{r['bad_folds']}, {r['lost']}, {r['refused']}, {r['voided']}, {r['reversed']}, {r['epochs']}, " \
-                   f"{r['settle']:.0f}, {r['orphans']}" if r["settle"] is not None else f"{r} (never settled)"
+                   f"{r['settle']:.0f}, {r['orphans']}, {r['ids']}" if r["settle"] is not None else f"{r} (never settled)"
         else:
             tail = f"{r['stale']} of {r['reads']}, {r['unanswered']}, {r['elections']}"
         print(f"{r['net']:6} {r['fault']:32} {r['system']:10} {r['ok']!s:>5}  {tail}", flush=True)

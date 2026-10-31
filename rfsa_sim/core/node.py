@@ -2,14 +2,22 @@
 
   event     (author, seq, height, parent hashes, payload); id = first 16 bytes of
             SHA-256(json.dumps([author, seq, height, parents, payload], sort_keys=True)), as hex
-  delivery  an event is delivered once all its parents are; children wait in `pending`
+  refs      every reference to an event, a parent in an event or a tip in a frontier advert, carries
+            its [author, seq, height] next to its id (not hashed: the cluster key covers it in
+            transit). A reference is settled if it is void for good (gone) or at or below the
+            checkpoint's greatest key: nothing new can be ordered there, so what it names is folded
+            or void. A settled reference counts as present, so a node keeps no ids beyond its store
+  delivery  an event is delivered once each parent is stored here or settled; children wait in
+            `pending`. An arriving event that is itself settled is a duplicate or a no-op: dropped
   recovery  a missing parent is fetched by hash after `fetch_after` ms, retried every `rtx` ms,
             first from whoever sent the child, then round-robin over the other peers
   frontier  every `hb` ms each node sends its tips to every peer (replaces heartbeats + acks).
             Unknown tips trigger a sync: send my tips, get back everything beyond them
   stability j holds e  <=>  e is an ancestor of j's advertised tips (walked once every tip is
             delivered here). Stable entries fold into the state machine's checkpoint in canonical
-            order (height, author, id) and leave memory; nothing else is ever pruned
+            order (height, author, id) and leave memory; nothing else is ever pruned. A gone event
+            leaves without waiting: it is a no-op, and references to it are settled anyway. It does
+            not move the checkpoint's greatest key, which only stable events may
   app       payloads other than votes are operations of a pluggable state machine (core/ledger.py
             StateMachine; the contract scenarios run the bank ledger). Snapshots carry its
             snapshot() bytes and joiners restore() them
@@ -23,9 +31,7 @@
             installs it and votes itself back in; members second that vote, and until the decision
             the server and the seconders keep holding events for it. A node that has folded further
             than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards.
-            Its writes past the cut that the snapshot lacks are gone once it installs, so when its
-            vote back in arrives, pending events from that gap stop waiting for their parents (a
-            member that delivered one advertises it, and sync brings it back)
+            Its writes past the cut are gone once its vote back in arrives: settled everywhere
   join      a new node knows only a seed's address and has no id. It sends "hello" (its address)
             until it holds a snapshot. Members pass the hello to the sponsor, the lowest-id member,
             which votes to add the address ({"op": "evict", ..., "add": [addr]}, out unchanged);
@@ -53,16 +59,24 @@ def quorum(n):
     return n // 2 + 1  # any two quorums share a node
 
 
-class CausalEvent:
-    __slots__ = ("id", "author", "seq", "height", "parents", "payload")
+REF = 12  # bytes for a reference's [author, seq, height], next to its id
 
-    def __init__(self, author, seq, height, parents, payload):
+
+class CausalEvent:
+    __slots__ = ("id", "author", "seq", "height", "parents", "payload", "refs")
+
+    def __init__(self, author, seq, height, parents, payload, refs=()):
+        """refs[k] = [author, seq, height] of parents[k]; not part of the id."""
         self.author, self.seq, self.height, self.parents, self.payload = author, seq, height, parents, payload
+        self.refs = list(refs)
         raw = json.dumps([author, seq, height, parents, payload], sort_keys=True).encode()
         self.id = hashlib.sha256(raw).hexdigest()[:2 * HASH]
 
-    def size(self):  # id + author/seq/height + parent hashes + payload
-        return HASH + 16 + HASH * len(self.parents) + 32
+    def ref(self):
+        return [self.author, self.seq, self.height]
+
+    def size(self):  # id + author/seq/height + parent references + payload
+        return HASH + 16 + (HASH + REF) * len(self.parents) + 32
 
 
 class Cluster:
@@ -96,12 +110,12 @@ class Node:
         self.addr, self.joining = addr if addr is not None else str(i), join
         self.peers = [str(j) for j in range(n)]  # peers[j]: node j's address
         self.store = {}                    # id -> event, every delivered event until stable
-        self.delivered = set()             # ids ever delivered (recognises duplicates)
+        self.count = 0                     # events delivered here, stable or not
         self.pending = {}                  # id -> event waiting for parents
         self.waiting = defaultdict(list)   # missing parent id -> waiting child ids
         self.requested = {}                # missing id -> fetch attempts so far
         self.last_sync = -1e9              # time of this node's last sync request
-        self.tips = {}                     # id -> height: the local frontier
+        self.tips = {}                     # id -> [author, seq, height]: the local frontier
         self.max_h = self.seq = 0
         self.known = [set() for _ in range(n)]  # known[j]: unstable ids j is known to hold
         self.ledger = Ledger(sm)
@@ -124,7 +138,8 @@ class Node:
     def emit(self, payload):
         self.seq += 1
         parents = sorted(self.tips)
-        ev = CausalEvent(self.i, self.seq, 1 + max(self.tips.values(), default=0), parents, payload)
+        height = 1 + max((r[2] for r in self.tips.values()), default=0)
+        ev = CausalEvent(self.i, self.seq, height, parents, payload, [self.tips[p] for p in parents])
         self.cl.stats["parents"].append(len(parents))
         self.deliver(ev)
         for j in range(self.n):
@@ -135,10 +150,10 @@ class Node:
         if self.i is None:  # still joining: ask again until a snapshot arrives
             self.send_to(self.joining, "hello", self.addr, len(self.addr) + 8)
             return
-        tips = list(self.tips)
+        tips = [[t, *r] for t, r in self.tips.items()]
         for j in range(self.n):
             if j != self.i:
-                self.send(j, "frontier", tips, HASH * len(tips) + 8)
+                self.send(j, "frontier", tips, (HASH + REF) * len(tips) + 8)
         self.check_members()
 
     # --- membership
@@ -219,26 +234,33 @@ class Node:
     def is_void(self, ev):
         return any(lo < ev.seq and (hi is None or ev.seq < hi) for lo, hi, _ in self.void.get(ev.author, []))
 
-    def gone(self, ev):
-        """Void, and its author has voted back in since: the author replaced its own events with a
-        snapshot's, so ev's ancestors may exist nowhere."""
-        return any(lo < ev.seq and hi is not None and ev.seq < hi for lo, hi, _ in self.void.get(ev.author, []))
+    def gone(self, author, seq):
+        """Void for good: its author has voted back in since, replacing its own events with a
+        snapshot's, so the event and its ancestors may exist nowhere."""
+        return any(lo < seq and hi is not None and seq < hi for lo, hi, _ in self.void.get(author, []))
 
-    def drop_gone(self, eid):
-        """Stop waiting for a pending gone event's parents, unless an event here waits for it."""
-        ev = self.pending.get(eid)
-        if ev is None or eid in self.waiting or not self.gone(ev):
-            return
-        del self.pending[eid]
-        self.cl.stats["dropped_void"] += 1
+    def settled(self, eid, ref):
+        """ref = [author, seq, height] of event eid: gone, or at or below the checkpoint's greatest
+        key, so it is folded or void. Nothing it names is still to apply."""
+        a, s, h = ref
+        return self.gone(a, s) or (h, a, eid) <= self.ledger.folded
+
+    def has(self, eid, ref):
+        return eid in self.store or ref is not None and self.settled(eid, ref)
+
+    def missing(self, ev):
+        refs = ev.refs if len(ev.refs) == len(ev.parents) else [None] * len(ev.parents)
+        return [p for p, r in zip(ev.parents, refs) if not self.has(p, r)]
+
+    def unwait(self, ev):
+        """ev no longer waits for parents: stop fetching those nothing else waits for."""
         for p in ev.parents:
             w = self.waiting.get(p)
-            if w and eid in w:
-                w.remove(eid)
+            if w and ev.id in w:
+                w.remove(ev.id)
                 if not w:
                     del self.waiting[p]
                     self.requested.pop(p, None)  # its fetch timer finds it gone and stops
-                    self.drop_gone(p)
 
     def serve(self, j, pin=True):
         """Send a peer this node's state to start from. An evicted peer's events are held until it
@@ -250,9 +272,8 @@ class Node:
         snap = dict(epoch=self.epoch, out=sorted(self.out), peers=list(self.peers),
                     void={a: [list(g) for g in gs] for a, gs in self.void.items()},
                     base=self.ledger.base.snapshot(), folded=self.ledger.folded, store=list(self.store.values()),
-                    delivered=sorted(self.delivered), tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
-        size = (sum(e.size() for e in snap["store"]) + HASH * len(snap["delivered"]) + self.ledger.base.wire_size()
-                + 8)
+                    count=self.count, tips=dict(self.tips), max_h=self.max_h, top=list(self.top))
+        size = sum(e.size() for e in snap["store"]) + self.ledger.base.wire_size() + 8
         self.send(j, "snapshot", snap, size)
 
     def on_snapshot(self, snap):
@@ -289,7 +310,7 @@ class Node:
             self.ledger.add(ev)
             if self.is_void(ev):
                 self.ledger.void(ev.id)
-        self.delivered, self.tips = set(snap["delivered"]), dict(snap["tips"])
+        self.tips, self.count = dict(snap["tips"]), snap["count"]
         self.max_h, self.top = snap["max_h"], list(snap["top"])
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
         self.known = [set() for _ in range(self.n)]
@@ -328,12 +349,15 @@ class Node:
             self.on_hello(m)
 
     def on_event(self, ev, src, kind):
-        if ev.id in self.delivered or ev.id in self.pending:
+        if ev.id in self.store or ev.id in self.pending:
             self.cl.stats["dup_" + kind] += 1
             return
         if ev.id in self.requested:
             self.cl.stats["attempts"].append(self.requested.pop(ev.id))
-        missing = [p for p in ev.parents if p not in self.delivered]
+        if self.settled(ev.id, ev.ref()):  # folded here already, or a no-op; references to it are settled
+            self.cl.stats["dup_settled"] += 1
+            return
+        missing = self.missing(ev)
         if not missing:
             self.deliver(ev)
             return
@@ -343,7 +367,7 @@ class Node:
             self.want(p, src)
 
     def want(self, pid, src):
-        if pid in self.delivered or pid in self.pending or pid in self.requested:
+        if pid in self.store or pid in self.pending or pid in self.requested:
             return
         self.requested[pid] = 0
         self.cl.sim.at(self.cl.fetch_after, lambda: self.fetch(pid, src))
@@ -367,10 +391,11 @@ class Node:
             self.cl.stats["fetch_miss"] += 1
 
     def on_frontier(self, tips, src):
-        if any(t not in self.delivered for t in tips):
+        """tips: [id, author, seq, height] each."""
+        if not all(self.has(t, r) for t, *r in tips):
             self.cl.sim.at(self.cl.fetch_after, lambda: self.sync(src, tips))
-            return  # walk only once every advertised tip is delivered here
-        known, stack = self.known[src], list(tips)
+            return  # walk only once every advertised tip is here or settled
+        known, stack = self.known[src], [t for t, *_ in tips]
         while stack:
             x = stack.pop()
             if x in known or x not in self.ledger.live:  # already known, or already stable and folded
@@ -379,7 +404,7 @@ class Node:
             stack.extend(self.store[x].parents)
 
     def sync(self, src, tips):
-        if all(t in self.delivered for t in tips) or self.cl.sim.t - self.last_sync < self.cl.rtx:
+        if all(self.has(t, r) for t, *r in tips) or self.cl.sim.t - self.last_sync < self.cl.rtx:
             return  # gap closed, or this node synced recently (one sync per node per window)
         self.last_sync = self.cl.sim.t
         self.cl.stats["syncs"] += 1
@@ -408,11 +433,11 @@ class Node:
             ev = work.pop()
             if ev.author >= self.n:  # a newcomer's: the votes admitting it are ancestors, delivered
                 self.tally()         # in this batch but not yet tallied
-            self.delivered.add(ev.id)
+            self.count += 1
             self.store[ev.id] = ev
             for p in ev.parents:
                 self.tips.pop(p, None)
-            self.tips[ev.id] = ev.height
+            self.tips[ev.id] = ev.ref()
             self.max_h = max(self.max_h, ev.height)
             self.top[ev.author] = max(self.top[ev.author], ev.seq)
             self.ledger.add(ev)
@@ -426,14 +451,16 @@ class Node:
             self.cl.hook(self.i, ev)
             for c in self.waiting.pop(ev.id, []):
                 child = self.pending.get(c)
-                if child is not None and all(q in self.delivered for q in child.parents):
+                if child is not None and not self.missing(child):
+                    self.unwait(child)
                     work.append(self.pending.pop(c))
         self.tally()
 
     # --- housekeeping
     def compact(self):
-        """Fold the longest stable canonical prefix; folded events leave the store. Then drop the
-        pending events whose parents may never come (drop_gone)."""
+        """Fold the longest stable canonical prefix; folded events leave the store, and so do gone
+        ones on the way. Then settle pending events: drop the settled ones, and deliver those whose
+        missing parents have become settled."""
         if self.i is None:
             return
         out = (self.out if self.my_vote is None else self.out & self.my_vote[0]) - self.pinned
@@ -441,16 +468,29 @@ class Node:
         for ent in sorted(self.ledger.live.values()):
             eid = ent[2]
             ev = self.store[eid]
+            if self.gone(ev.author, ev.seq):
+                self.ledger.drop(eid)
             # a pending vote that hasn't seen ev may still make it void
-            if not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
+            elif not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
                 break
-            self.ledger.fold(eid)
-            self.cl.stats["fold_lag_h"].append(self.max_h - ent[0])  # how far behind the frontier
+            else:
+                self.ledger.fold(eid)
+                self.cl.stats["fold_lag_h"].append(self.max_h - ent[0])  # how far behind the frontier
             for k in self.known:
                 k.discard(eid)
             del self.store[eid]
-        for eid in list(self.pending):
-            self.drop_gone(eid)
+        for eid in sorted(self.pending):
+            ev = self.pending[eid]
+            if self.settled(eid, ev.ref()):
+                del self.pending[eid]
+                self.unwait(ev)
+                self.cl.stats["dropped_settled"] += 1
+        for eid in sorted(self.pending):
+            ev = self.pending.get(eid)
+            if ev is not None and not self.missing(ev):
+                del self.pending[eid]
+                self.unwait(ev)
+                self.deliver(ev)
 
     def state(self):
         """The tentative state: the checkpoint plus every unstable operation, in canonical order."""
@@ -460,4 +500,4 @@ class Node:
 
     def footprint(self):
         return dict(store=len(self.store), pending=len(self.pending), ledger=len(self.ledger.live),
-                    known=sum(map(len, self.known)), delivered_ids=len(self.delivered))
+                    known=sum(map(len, self.known)))

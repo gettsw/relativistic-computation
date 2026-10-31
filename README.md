@@ -224,8 +224,9 @@ other computer had received it yet.
   captured (harmless for events, which are deduplicated, but a replayed old message is accepted).
   Anyone holding the key is a full member: keep it secret, and change it on every computer at once
   (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard.
-- **History is never fully forgotten.** Each computer remembers every event id it has seen, so
-  that it can spot duplicates, and that list only grows.
+- **No rolling upgrades.** Each reference to an event now carries its author, sequence number and
+  height beside its id, so computers on this version can't talk to earlier ones, and an earlier
+  `state.json` won't load. Upgrade every computer at once, starting from empty `--data` folders.
 - **Applications are compiled in.** The daemon runs the bank ledger or the key-value register
   (`--app`); adding one means implementing the trait in `rfsa-daemon/src/apps` and adding it to
   `--app`, not loading a plugin at run time.

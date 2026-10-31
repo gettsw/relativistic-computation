@@ -103,8 +103,7 @@ fn crashed_node_catches_up_after_peers_fold() {
 }
 
 /// With --evict, a node cut off past the timeout is voted out: the other two keep finalizing, its
-/// writes from the cut-off stretch are dropped, and on heal it rejoins from a snapshot. 5,000
-/// events make that snapshot several hundred KB, too big for a datagram: it must go over TCP.
+/// writes from the cut-off stretch are dropped, and on heal it rejoins from a snapshot.
 #[test]
 fn offline_node_is_evicted_and_rejoins() {
     let (peers, dirs) = setup("evict", 3);
@@ -145,8 +144,8 @@ fn offline_node_is_evicted_and_rejoins() {
 }
 
 /// A fourth node joins a running 3-node cluster with --join: refused writes until admitted, then
-/// node 3 everywhere, starting from a snapshot too big for a datagram (so it comes over TCP), and
-/// still node 3 after a restart from its own state.json.
+/// node 3 everywhere, starting from a snapshot, and still node 3 after a restart from its own
+/// state.json.
 #[test]
 fn new_node_joins_a_running_cluster() {
     let (peers, dirs) = setup("join", 4);
@@ -154,7 +153,7 @@ fn new_node_joins_a_running_cluster() {
     let founders = addrs[..3].join(",");
     let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &founders, &dirs[i], &[])).collect();
     for k in 0..3000 {
-        ds[k % 3].write("deposit", "a", 1); // ~100 KB of delivered ids for the snapshot to carry
+        ds[k % 3].write("deposit", "a", 1);
     }
     let joiner = ["--listen", addrs[3], "--join", addrs[0]];
     ds.push(Daemon::spawn_args(&joiner, &dirs[3]));
