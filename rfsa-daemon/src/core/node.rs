@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::event::{CausalEvent, HASH};
+use super::event::{CausalEvent, Ref, HASH, REF};
 use super::ledger::{Key, Ledger};
 use super::prune::is_stable;
 use crate::scheduler::Sim;
@@ -15,13 +15,16 @@ use crate::sm::StateMachine;
 pub enum Msg {
     Event(CausalEvent),
     FetchReply(CausalEvent),
-    Frontier(Vec<String>),
+    Frontier(Vec<Tip>),
     Fetch(String),
     Sync(Vec<String>),
     SyncReply(Vec<CausalEvent>),
     Snapshot(Box<Snapshot>),
     Hello(String), // a node asking to join, by address (or a new member waiting for its snapshot)
 }
+
+/// A frontier entry: (id, author, seq, height), on the wire as [id, author, seq, height].
+pub type Tip = (String, usize, u64, u64);
 
 /// (lo, hi, epoch): an author's seqs lo < s < hi are no-ops; hi is None until it votes back in.
 pub type Gap = (u64, Option<u64>, u64);
@@ -39,8 +42,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub folded: Option<Key>, // how far base goes
     pub store: Vec<CausalEvent>, // in insertion order
-    pub delivered: Vec<String>,
-    pub tips: Vec<(String, u64)>,
+    #[serde(default)]
+    pub count: u64,
+    pub tips: Vec<Tip>,
     pub max_h: u64,
     pub top: BTreeMap<usize, u64>,
 }
@@ -97,7 +101,7 @@ pub enum Action {
     Emit(usize, Value),
     Deliver { src: Option<usize>, dst: usize, msg: Msg }, // src: the sender's id, None before it has one
     Fetch { node: usize, pid: String, target: usize },
-    Sync { node: usize, src: usize, tips: Vec<String> },
+    Sync { node: usize, src: usize, tips: Vec<Tip> },
 }
 
 impl Action {
@@ -182,20 +186,6 @@ impl<S: StateMachine> Cluster<S> {
     }
 }
 
-/// A state.json written before heights were kept lists bare ids: their heights are unknown.
-fn ids_or_heights<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, u64>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Form {
-        Heights(HashMap<String, u64>),
-        Ids(Vec<String>),
-    }
-    Ok(match Form::deserialize(d)? {
-        Form::Heights(m) => m,
-        Form::Ids(v) => v.into_iter().map(|id| (id, 0)).collect(),
-    })
-}
-
 fn never_synced() -> f64 {
     -1e9
 }
@@ -213,14 +203,14 @@ pub struct Node<S: StateMachine> {
     pub joining: Option<String>, // a seed's address, until this new node holds a snapshot
     pub store: HashMap<String, (u64, CausalEvent)>, // id -> (insertion no., event) until stable
     stored: u64,
-    #[serde(deserialize_with = "ids_or_heights")]
-    pub delivered: HashMap<String, u64>, // id -> height; 0 if unknown (delivered before a snapshot)
+    #[serde(default)]
+    pub count: u64, // events delivered here, stable or not
     pub pending: HashMap<String, CausalEvent>,
     waiting: HashMap<String, Vec<String>>, // missing parent id -> waiting child ids
     requested: HashMap<String, u32>,       // missing id -> fetch attempts so far
     #[serde(skip, default = "never_synced")] // sim time restarts with the process
     last_sync: f64,
-    pub tips: Vec<(String, u64)>, // the local frontier, in insertion order (it goes on the wire)
+    pub tips: Vec<Tip>, // the local frontier, in insertion order (it goes on the wire)
     pub max_h: u64,
     seq: u64,
     pub known: Vec<HashSet<String>>, // known[j]: unstable ids j is known to hold
@@ -258,7 +248,7 @@ impl<S: StateMachine> Node<S> {
             joining: None,
             store: HashMap::new(),
             stored: 0,
-            delivered: HashMap::new(),
+            count: 0,
             pending: HashMap::new(),
             waiting: HashMap::new(),
             requested: HashMap::new(),
@@ -302,7 +292,7 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn tip_ids(&self) -> Vec<String> {
-        self.tips.iter().map(|(id, _)| id.clone()).collect()
+        self.tips.iter().map(|t| t.0.clone()).collect()
     }
 
     /// Run one scheduled action addressed to this node; timers reschedule themselves.
@@ -337,13 +327,14 @@ impl<S: StateMachine> Node<S> {
     }
 
     /// Replay one event from a durable log after a restart, in original delivery order. Skips
-    /// what is already delivered (the log may overlap the checkpoint) and, defensively, anything
-    /// whose parents are unknown: peers resend it. Keeps `seq` ahead of this node's own events.
+    /// what is already stored or settled (the log may overlap the checkpoint) and, defensively,
+    /// anything whose parents are unknown: peers resend it. Keeps `seq` ahead of this node's own
+    /// events.
     pub fn restore(&mut self, ev: CausalEvent, cx: &mut Ctx) {
         if ev.author == self.i {
             self.seq = self.seq.max(ev.seq);
         }
-        if !self.delivered.contains_key(&ev.id) && ev.parents.iter().all(|p| self.delivered.contains_key(p)) {
+        if !self.store.contains_key(&ev.id) && !self.settled(&ev.id, ev.r()) && self.missing(&ev).is_empty() {
             self.deliver(ev, cx);
         }
     }
@@ -351,10 +342,12 @@ impl<S: StateMachine> Node<S> {
     // --- sending
     pub fn emit(&mut self, payload: Value, cx: &mut Ctx) -> String {
         self.seq += 1;
-        let mut parents = self.tip_ids();
-        parents.sort();
-        let height = 1 + self.tips.iter().map(|t| t.1).max().unwrap_or(0);
-        let ev = CausalEvent::new(self.i, self.seq, height, parents, payload);
+        let mut tips = self.tips.clone();
+        tips.sort();
+        let height = 1 + self.tips.iter().map(|t| t.3).max().unwrap_or(0);
+        let parents = tips.iter().map(|t| t.0.clone()).collect();
+        let mut ev = CausalEvent::new(self.i, self.seq, height, parents, payload);
+        ev.refs = tips.iter().map(|t| (t.1, t.2, t.3)).collect();
         cx.stats.parents.push(ev.parents.len());
         self.deliver(ev.clone(), cx);
         for j in (0..self.n).filter(|&j| j != self.i) {
@@ -369,9 +362,9 @@ impl<S: StateMachine> Node<S> {
             cx.send(None, &self.addr, seed, Msg::Hello(self.addr.clone()), self.addr.len() + 8);
             return;
         }
-        let tips = self.tip_ids();
+        let tips = self.tips.clone();
         for j in (0..self.n).filter(|&j| j != self.i) {
-            self.send(j, Msg::Frontier(tips.clone()), HASH * tips.len() + 8, cx);
+            self.send(j, Msg::Frontier(tips.clone()), (HASH + REF) * tips.len() + 8, cx);
         }
         self.check_members(cx);
     }
@@ -492,28 +485,40 @@ impl<S: StateMachine> Node<S> {
         gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_none_or(|h| ev.seq < h))
     }
 
-    /// Void, and its author has voted back in since: the author replaced its own events with a
-    /// snapshot's, so the event's ancestors may exist nowhere.
-    fn gone(&self, ev: &CausalEvent) -> bool {
-        let gaps = self.void.get(&ev.author).into_iter().flatten();
-        gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_some_and(|h| ev.seq < h))
+    /// Void for good: its author has voted back in since, replacing its own events with a
+    /// snapshot's, so the event and its ancestors may exist nowhere.
+    fn gone(&self, author: usize, seq: u64) -> bool {
+        let gaps = self.void.get(&author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < seq && hi.is_some_and(|h| seq < h))
     }
 
-    /// Stop waiting for a pending gone event's parents, unless an event here waits for it.
-    fn drop_gone(&mut self, eid: &str, cx: &mut Ctx) {
-        if self.waiting.contains_key(eid) || !self.pending.get(eid).is_some_and(|ev| self.gone(ev)) {
-            return;
-        }
-        let ev = self.pending.remove(eid).unwrap();
-        cx.stats.inc("dropped_void", 1);
+    /// Event `eid` is gone, or at or below the checkpoint's greatest key, so it is folded or void:
+    /// nothing it names is still to apply.
+    fn settled(&self, eid: &str, (author, seq, height): Ref) -> bool {
+        self.gone(author, seq) || self.ledger.folded.as_ref().is_some_and(|f| (height, author, eid) <= (f.0, f.1, &f.2))
+    }
+
+    fn has(&self, eid: &str, r: Option<Ref>) -> bool {
+        self.store.contains_key(eid) || r.is_some_and(|r| self.settled(eid, r))
+    }
+
+    /// The parents of `ev` neither stored here nor settled. Refs that don't match the parents
+    /// (an older peer) count for nothing.
+    fn missing(&self, ev: &CausalEvent) -> Vec<String> {
+        let refs = ev.refs.len() == ev.parents.len();
+        let r = |k: usize| refs.then(|| ev.refs[k]);
+        (ev.parents.iter().enumerate()).filter(|(k, p)| !self.has(p, r(*k))).map(|(_, p)| p.clone()).collect()
+    }
+
+    /// `ev` no longer waits for parents: stop fetching those nothing else waits for.
+    fn unwait(&mut self, ev: &CausalEvent) {
         for p in &ev.parents {
             let Some(w) = self.waiting.get_mut(p) else { continue };
-            let Some(k) = w.iter().position(|c| c == eid) else { continue };
+            let Some(k) = w.iter().position(|c| *c == ev.id) else { continue };
             w.remove(k);
             if w.is_empty() {
                 self.waiting.remove(p);
                 self.requested.remove(p); // its fetch timer finds it gone and stops
-                self.drop_gone(p, cx);
             }
         }
     }
@@ -531,8 +536,6 @@ impl<S: StateMachine> Node<S> {
         cx.stats.inc("snapshots", 1);
         let mut store: Vec<&(u64, CausalEvent)> = self.store.values().collect();
         store.sort_by_key(|(no, _)| *no);
-        let mut delivered: Vec<String> = self.delivered.keys().cloned().collect();
-        delivered.sort();
         let snap = Snapshot {
             epoch: self.epoch,
             out: self.out.clone(),
@@ -541,15 +544,12 @@ impl<S: StateMachine> Node<S> {
             base,
             folded: self.ledger.folded.clone(),
             store: store.into_iter().map(|(_, e)| e.clone()).collect(),
-            delivered,
+            count: self.count,
             tips: self.tips.clone(),
             max_h: self.max_h,
             top: self.top.clone(),
         };
-        let size = snap.store.iter().map(CausalEvent::size).sum::<usize>()
-            + HASH * snap.delivered.len()
-            + self.ledger.base.wire_size()
-            + 8;
+        let size = snap.store.iter().map(CausalEvent::size).sum::<usize>() + self.ledger.base.wire_size() + 8;
         self.send(j, Msg::Snapshot(Box::new(snap)), size, cx);
     }
 
@@ -613,11 +613,7 @@ impl<S: StateMachine> Node<S> {
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
         }
-        self.delivered = snap.delivered.into_iter().map(|id| (id, 0)).collect();
-        let known = self.store.values().map(|(_, e)| (&e.id, e.height)).chain(snap.tips.iter().map(|(id, h)| (id, *h)));
-        for (id, h) in known {
-            self.delivered.insert(id.clone(), h);
-        }
+        self.count = snap.count;
         self.tips = snap.tips;
         self.max_h = snap.max_h;
         self.top = snap.top;
@@ -671,14 +667,18 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn on_event(&mut self, ev: CausalEvent, src: usize, kind: &str, cx: &mut Ctx) {
-        if self.delivered.contains_key(&ev.id) || self.pending.contains_key(&ev.id) {
+        if self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) {
             cx.stats.inc(&format!("dup_{kind}"), 1);
             return;
         }
         if let Some(a) = self.requested.remove(&ev.id) {
             cx.stats.attempts.push(a);
         }
-        let missing: Vec<String> = ev.parents.iter().filter(|p| !self.delivered.contains_key(*p)).cloned().collect();
+        if self.settled(&ev.id, ev.r()) {
+            // folded here already, or a no-op; references to it are settled
+            return cx.stats.inc("dup_settled", 1);
+        }
+        let missing = self.missing(&ev);
         if missing.is_empty() {
             self.deliver(ev, cx);
             return;
@@ -692,7 +692,7 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn want(&mut self, pid: String, src: usize, cx: &mut Ctx) {
-        if self.delivered.contains_key(&pid) || self.pending.contains_key(&pid) || self.requested.contains_key(&pid) {
+        if self.store.contains_key(&pid) || self.pending.contains_key(&pid) || self.requested.contains_key(&pid) {
             return;
         }
         self.requested.insert(pid.clone(), 0);
@@ -718,12 +718,16 @@ impl<S: StateMachine> Node<S> {
         }
     }
 
-    fn on_frontier(&mut self, tips: Vec<String>, src: usize, cx: &mut Ctx) {
-        if tips.iter().any(|t| !self.delivered.contains_key(t)) {
+    fn has_tips(&self, tips: &[Tip]) -> bool {
+        tips.iter().all(|t| self.has(&t.0, Some((t.1, t.2, t.3))))
+    }
+
+    fn on_frontier(&mut self, tips: Vec<Tip>, src: usize, cx: &mut Ctx) {
+        if !self.has_tips(&tips) {
             cx.sim.at(cx.fetch_after, Action::Sync { node: self.i, src, tips });
-            return; // walk only once every advertised tip is delivered here
+            return; // walk only once every advertised tip is here or settled
         }
-        let mut stack = tips;
+        let mut stack: Vec<String> = tips.into_iter().map(|t| t.0).collect();
         while let Some(x) = stack.pop() {
             // already known, or already stable and folded
             if self.known[src].contains(&x) || !self.ledger.live.contains_key(&x) {
@@ -734,8 +738,8 @@ impl<S: StateMachine> Node<S> {
         }
     }
 
-    pub fn sync(&mut self, src: usize, tips: Vec<String>, cx: &mut Ctx) {
-        if tips.iter().all(|t| self.delivered.contains_key(t)) || cx.sim.t - self.last_sync < cx.rtx {
+    pub fn sync(&mut self, src: usize, tips: Vec<Tip>, cx: &mut Ctx) {
+        if self.has_tips(&tips) || cx.sim.t - self.last_sync < cx.rtx {
             return; // gap closed, or this node synced recently (one sync per node per window)
         }
         self.last_sync = cx.sim.t;
@@ -773,8 +777,13 @@ impl<S: StateMachine> Node<S> {
         while let Some(ev) = work.pop() {
             // The canonical order and the fold rule rely on a child sorting above its parents
             // (lean/RFSA/Protocol.lean); a peer's hash covers its height but not its correctness.
-            // Every node sees the same parent heights, so every node drops the same events.
-            if ev.parents.iter().any(|p| self.delivered.get(p).is_some_and(|&h| h >= ev.height)) {
+            // A stored parent's height is its own; a settled one's is what the reference claims.
+            let refs = ev.refs.len() == ev.parents.len();
+            let low = ev.parents.iter().enumerate().any(|(k, p)| {
+                let h = self.store.get(p).map(|(_, e)| e.height).or(refs.then(|| ev.refs[k].2));
+                h.is_some_and(|h| h >= ev.height)
+            });
+            if low {
                 cx.stats.inc("bad_height", 1);
                 continue;
             }
@@ -783,9 +792,9 @@ impl<S: StateMachine> Node<S> {
                 // not yet tallied
                 self.tally(cx);
             }
-            self.delivered.insert(ev.id.clone(), ev.height);
-            self.tips.retain(|(id, _)| !ev.parents.contains(id));
-            self.tips.push((ev.id.clone(), ev.height));
+            self.count += 1;
+            self.tips.retain(|t| !ev.parents.contains(&t.0));
+            self.tips.push((ev.id.clone(), ev.author, ev.seq, ev.height));
             self.max_h = self.max_h.max(ev.height);
             let top = self.top.entry(ev.author).or_default();
             *top = (*top).max(ev.seq);
@@ -803,21 +812,25 @@ impl<S: StateMachine> Node<S> {
                 self.ledger.void(&ev.id);
             }
             (cx.hook)(self.i, &ev);
-            for c in self.waiting.remove(&ev.id).unwrap_or_default() {
-                let ready = self.pending.get(&c).is_some_and(|ch| ch.parents.iter().all(|q| self.delivered.contains_key(q)));
-                if ready {
-                    work.push(self.pending.remove(&c).unwrap());
+            // stored before its children are checked: they find it here
+            self.stored += 1;
+            let id = ev.id.clone();
+            self.store.insert(id.clone(), (self.stored, ev));
+            for c in self.waiting.remove(&id).unwrap_or_default() {
+                if self.pending.get(&c).is_some_and(|ch| self.missing(ch).is_empty()) {
+                    let child = self.pending.remove(&c).unwrap();
+                    self.unwait(&child);
+                    work.push(child);
                 }
             }
-            self.stored += 1;
-            self.store.insert(ev.id.clone(), (self.stored, ev));
         }
         self.tally(cx);
     }
 
     // --- housekeeping
-    /// Fold the longest stable canonical prefix; folded events leave the store. Then drop the
-    /// pending events whose parents may never come (drop_gone).
+    /// Fold the longest stable canonical prefix; folded events leave the store, and so do gone ones
+    /// on the way. Then settle pending events: drop the settled ones, and deliver those whose
+    /// missing parents have become settled.
     pub fn compact(&mut self, cx: &mut Ctx) {
         if self.joining.is_some() {
             return;
@@ -831,20 +844,38 @@ impl<S: StateMachine> Node<S> {
             self.votes.get(&self.epoch).map(|vs| vs.values().map(vote_out).collect()).unwrap_or_default();
         for (h, author, eid) in self.ledger.sorted_live() {
             let seq = self.store[&eid].1.seq;
-            // a pending vote that hasn't seen this event may still make it void
-            if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
+            if self.gone(author, seq) {
+                self.ledger.drop(&eid);
+            } else if !is_stable(&eid, &self.known, self.i, &out)
+                // a pending vote that hasn't seen this event may still make it void
+                || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s))
+            {
                 break;
+            } else {
+                self.ledger.fold(&eid);
+                cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
             }
-            self.ledger.fold(&eid);
-            cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
             for k in &mut self.known {
                 k.remove(&eid);
             }
             self.store.remove(&eid);
         }
-        let ids: Vec<String> = self.pending.keys().cloned().collect();
-        for eid in ids {
-            self.drop_gone(&eid, cx);
+        let mut ids: Vec<String> = self.pending.keys().cloned().collect();
+        ids.sort();
+        for eid in &ids {
+            let ev = &self.pending[eid];
+            if self.settled(eid, ev.r()) {
+                let ev = self.pending.remove(eid).unwrap();
+                self.unwait(&ev);
+                cx.stats.inc("dropped_settled", 1);
+            }
+        }
+        for eid in &ids {
+            if self.pending.get(eid).is_some_and(|ev| self.missing(ev).is_empty()) {
+                let ev = self.pending.remove(eid).unwrap();
+                self.unwait(&ev);
+                self.deliver(ev, cx);
+            }
         }
     }
 
@@ -881,9 +912,10 @@ mod tests {
         let op = json!({"op": "deposit", "acct": "a", "amt": 1});
         let parent = nd.emit(op.clone(), &mut cx); // height 1
         for (h, ok) in [(1, false), (2, true)] {
-            let ev = CausalEvent::new(1, h, h, vec![parent.clone()], op.clone());
+            let mut ev = CausalEvent::new(1, h, h, vec![parent.clone()], op.clone());
+            ev.refs = vec![(0, 1, 1)];
             nd.on_msg(Some(1), Msg::Event(ev.clone()), &mut cx);
-            assert_eq!(nd.delivered.contains_key(&ev.id), ok, "height {h}");
+            assert_eq!(nd.store.contains_key(&ev.id), ok, "height {h}");
         }
         assert_eq!(cx.stats.counters["bad_height"], 1);
     }

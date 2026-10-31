@@ -99,6 +99,11 @@ class Ledger:
         self.folded = max(self.folded, ent[:OP])
         _apply(self.base, ent[OP])
 
+    def drop(self, eid):
+        """Remove a no-op entry out of order (a gone event): it changes nothing, and it must not
+        move `folded`, which only stable entries may."""
+        del self.live[eid]
+
     def state(self):
         s = self.base.clone()
         for ent in sorted(self.live.values()):

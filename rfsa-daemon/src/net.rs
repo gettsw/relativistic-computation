@@ -189,4 +189,37 @@ mod tests {
         *bad.last_mut().unwrap() ^= 1;
         assert_eq!(open(&k, from, &bad), None, "tampered");
     }
+
+    /// A snapshot too big for a datagram goes over TCP and arrives sealed for its sender.
+    #[tokio::test]
+    async fn a_big_snapshot_goes_over_tcp() {
+        use crate::core::event::CausalEvent;
+        use crate::core::node::Snapshot;
+        let me: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        listen_streams(me, tx).await.unwrap();
+        let sock = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let from = sock.local_addr().unwrap().to_string();
+        let net = UdpNet { sock, blocked: Rc::default(), key: peer_key(b"0123456789abcdef") };
+        let ev = |k: u64| CausalEvent::new(0, k, k, vec![], serde_json::json!({"op": "deposit", "acct": "a", "amt": k}));
+        let store: Vec<CausalEvent> = (1..1000).map(ev).collect();
+        let snap = Snapshot {
+            epoch: 0,
+            out: Default::default(),
+            peers: vec![],
+            void: Default::default(),
+            base: vec![],
+            folded: None,
+            store,
+            count: 999,
+            tips: vec![],
+            max_h: 999,
+            top: Default::default(),
+        };
+        net.send_msg(Msg::Snapshot(Box::new(snap)), &from, me);
+        let (got_from, bytes) = timeout(STREAM_TIMEOUT, rx.recv()).await.unwrap().unwrap();
+        assert!(bytes.len() > MAX_DATAGRAM && got_from.to_string() == from);
+        let Ok(Msg::Snapshot(s)) = serde_json::from_slice(open(&net.key, &from, &bytes).unwrap()) else { panic!() };
+        assert_eq!((s.store.len(), s.count), (999, 999));
+    }
 }

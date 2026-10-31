@@ -107,8 +107,16 @@ impl Drop for Dirs {
 
 /// `n` free loopback UDP addresses as a --peers list, and an empty data dir per node.
 pub fn setup(name: &str, n: usize) -> (String, Dirs) {
-    let socks: Vec<_> = (0..n).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
-    let peers = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect::<Vec<_>>().join(",");
+    // free for TCP and UDP alike: with --evict or --join a daemon binds both (Windows reserves some
+    // TCP ranges, so a port free for UDP alone can fail with os error 10013)
+    let both = || loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if let Ok(udp) = std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+            return (tcp, udp);
+        }
+    };
+    let socks: Vec<_> = (0..n).map(|_| both()).collect();
+    let peers = socks.iter().map(|s| s.1.local_addr().unwrap().to_string()).collect::<Vec<_>>().join(",");
     drop(socks); // free the ports for the daemons
     let dirs: Vec<PathBuf> = (0..n)
         .map(|i| std::env::temp_dir().join(format!("rfsa-{name}-{}-{i}", std::process::id())))

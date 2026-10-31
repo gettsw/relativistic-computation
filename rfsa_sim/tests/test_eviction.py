@@ -63,7 +63,7 @@ def test_rejoin_never_takes_a_checkpoint_back_and_peers_stop_fetching_what_it_di
         if ent[3] is not None:  # a vote or a voided write changes nothing, whenever it folds
             assert ent[:3] > last.get(ledger, ()), "a checkpoint went backwards"
             last[ledger] = ent[:3]
-    assert out["stats"]["kept_checkpoint"] == 1 and out["stats"]["dropped_void"] == 2
+    assert out["stats"]["kept_checkpoint"] == 1 and out["stats"]["dropped_settled"] == 2
     nodes = out["nodes"]
     assert all(nd["checkpoint"] == nodes[0]["checkpoint"] and not nd["pending"] for nd in nodes)
     assert not [r for r in out["log"] if r[1] == "fetch" and r[0] > 1000]  # no fetch loop left

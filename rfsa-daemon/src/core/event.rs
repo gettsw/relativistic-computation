@@ -6,6 +6,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const HASH: usize = 16; // bytes per event id
+pub const REF: usize = 12; // bytes for a reference's (author, seq, height), next to its id
+
+/// What a reference to an event carries besides its id: (author, seq, height). Enough to tell
+/// whether the event is settled (folded or void for good) without holding it.
+pub type Ref = (usize, u64, u64);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CausalEvent {
@@ -15,6 +20,8 @@ pub struct CausalEvent {
     pub height: u64,
     pub parents: Vec<String>, // sorted by the emitter
     pub payload: Value,
+    #[serde(default)] // refs[k] belongs to parents[k]; not part of the id
+    pub refs: Vec<Ref>,
 }
 
 impl CausalEvent {
@@ -22,7 +29,11 @@ impl CausalEvent {
         let raw = Value::Array(vec![author.into(), seq.into(), height.into(), parents.clone().into(), payload.clone()]);
         let digest = Sha256::digest(canonical_json(&raw).as_bytes());
         let id = digest[..HASH].iter().map(|b| format!("{b:02x}")).collect();
-        CausalEvent { id, author, seq, height, parents, payload }
+        CausalEvent { id, author, seq, height, parents, payload, refs: vec![] }
+    }
+
+    pub fn r(&self) -> Ref {
+        (self.author, self.seq, self.height)
     }
 
     /// The id really is the hash of the content (peers can send anything).
@@ -30,9 +41,9 @@ impl CausalEvent {
         Self::new(self.author, self.seq, self.height, self.parents.clone(), self.payload.clone()).id == self.id
     }
 
-    /// id + author/seq/height + parent hashes + payload
+    /// id + author/seq/height + parent references + payload
     pub fn size(&self) -> usize {
-        HASH + 16 + HASH * self.parents.len() + 32
+        HASH + 16 + (HASH + REF) * self.parents.len() + 32
     }
 }
 

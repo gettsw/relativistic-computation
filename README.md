@@ -217,8 +217,9 @@ messages:
 These are proofs about the model, not about the Rust code. They assume SHA-256 has no collisions,
 and that every event's height is above its parents' heights. The daemon enforces the second: it
 drops an event whose height isn't above every parent's (counted as `bad_height`). The one gap is
-a parent that was filed away before a snapshot: the daemon doesn't know that parent's height, so
-it skips that parent in the check. The model leaves out eviction, joining and crash recovery.
+a parent that has already been filed away: the daemon no longer holds it, so it takes that
+parent's height from the reference, which the hash doesn't cover. The model leaves out eviction,
+joining and crash recovery.
 
 ## Current limitations (v0.1)
 
@@ -242,8 +243,9 @@ it skips that parent in the check. The model leaves out eviction, joining and cr
   captured (harmless for events, which are deduplicated, but a replayed old message is accepted).
   Anyone holding the key is a full member: keep it secret, and change it on every computer at once
   (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard.
-- **History is never fully forgotten.** Each computer remembers every event id it has seen, so
-  that it can spot duplicates, and that list only grows.
+- **No rolling upgrades.** Each reference to an event now carries its author, sequence number and
+  height beside its id, so computers on this version can't talk to earlier ones, and an earlier
+  `state.json` won't load. Upgrade every computer at once, starting from empty `--data` folders.
 - **Applications are compiled in.** The daemon runs the bank ledger or the key-value register
   (`--app`); adding one means implementing the trait in `rfsa-daemon/src/apps` and adding it to
   `--app`, not loading a plugin at run time.

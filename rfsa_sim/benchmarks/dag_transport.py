@@ -56,10 +56,10 @@ def run_dag(n, scen, work, duration, heal, seed, warm=WARM, hb=50.0, rtx=200.0, 
             fp = nd.footprint()
             for k, v in fp.items():
                 peak[k] = max(peak[k], v)
-            peak["total"] = max(peak["total"], sum(v for k, v in fp.items() if k != "delivered_ids"))
+            peak["total"] = max(peak["total"], sum(fp.values()))
             ev_b = 64 + HASH * float(np.mean(cl.stats["parents"] or [0]))  # bytes per stored event
             peak["bytes"] = max(peak["bytes"], (fp["store"] + fp["pending"]) * ev_b
-                                + 48 * fp["ledger"] + HASH * (fp["known"] + fp["delivered_ids"]))
+                                + 48 * fp["ledger"] + HASH * fp["known"])
         sim.at(50.0, sample)
 
     sim.at(50.0, sample)
@@ -80,7 +80,7 @@ def run_dag(n, scen, work, duration, heal, seed, warm=WARM, hb=50.0, rtx=200.0, 
     st = cl.stats
     return dict(system="dag", durable_per_s=done / duration * 1000, lat=lat, lost=len(work) - len(lat),
                 ok=ok, msgs=net.sent, bytes=net.bytes, kinds=dict(net.kinds), peak=dict(peak),
-                final=max(sum(v for k, v in nd.footprint().items() if k != "delivered_ids") for nd in nodes),
+                final=max(sum(nd.footprint().values()) for nd in nodes),
                 unstable_end=max(len(nd.ledger.live) for nd in nodes),
                 unstable_total=sum(len(nd.ledger.live) for nd in nodes), events_total=len(events),
                 fold_lag_h=list(st["fold_lag_h"]), heights_per_s=h_load / (duration / 1000),

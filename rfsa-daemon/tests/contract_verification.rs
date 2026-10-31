@@ -38,7 +38,8 @@ impl Net for ScriptNet {
         let body = match &msg {
             Msg::Event(e) | Msg::FetchReply(e) => json!(e.id),
             Msg::SyncReply(evs) => json!(evs.iter().map(|e| &e.id).collect::<Vec<_>>()),
-            Msg::Frontier(t) | Msg::Sync(t) => json!(t),
+            Msg::Frontier(t) => json!(t),
+            Msg::Sync(t) => json!(t),
             Msg::Fetch(pid) | Msg::Hello(pid) => json!(pid),
             // the bank ledger's snapshot is its balances as JSON
             Msg::Snapshot(s) => json!([s.epoch, serde_json::from_slice::<Value>(&s.base).unwrap()]),
@@ -135,7 +136,7 @@ fn golden_contract() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rfsa_sim/contract_golden.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let golden = golden.as_object().unwrap();
-    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "rejoin-ahead", "join"] {
+    for name in ["conflict", "lost-parent", "partition-heal", "evict-rejoin", "rejoin-ahead", "settle", "join"] {
         assert!(golden.contains_key(name), "golden file lacks scenario {name}");
     }
     for (name, g) in golden {
