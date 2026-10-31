@@ -98,6 +98,23 @@ SCENARIOS = {
         drops=[], cut=[100, 3000, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
         writes=[[20, 0, _w("deposit", 10)], [150, 1, _w("withdraw_if", 50)], [160, 2, _w("deposit", 5)],
                 [1000, 3, _w("withdraw_if", 40)], [1010, 1, _w("deposit", 7)]]),
+    # nodes 3 and 4 are cut off together and voted out, then both ask back in at once. 3 is near 0 and 1,
+    # 4 near 2, so members split between the two votes and the epoch dies; then node 3 asks again first
+    "two-rejoin": dict(
+        n=5, accounts={"acct": 100},
+        delay=[[0 if i == j else 40 if (i, j) in {(3, 2), (2, 3), (4, 0), (4, 1), (0, 4), (1, 4)} else 5
+                for j in range(5)] for i in range(5)],
+        drops=[], cut=[100, 1500, [3, 4]], hb=50, rtx=200, fetch_after=10, until=2500, t_evict=300,
+        writes=[[20, 0, _w("deposit", 10)], [1000, 1, _w("withdraw_if", 50)], [2200, 3, _w("withdraw_if", 40)],
+                [2210, 4, _w("withdraw_if", 30)]]),
+    # the same with uneven links: nodes 3 and 4 install snapshots that lack votes of their own, and offer
+    # those votes again
+    "rejoin-own-vote": dict(
+        n=5, accounts={"acct": 100},
+        delay=[[0, 10, 120, 5, 80], [5, 0, 10, 5, 5], [5, 120, 0, 80, 5], [40, 120, 5, 0, 40], [120, 5, 80, 5, 0]],
+        drops=[], cut=[100, 1500, [3, 4]], hb=50, rtx=200, fetch_after=10, until=3000, t_evict=300,
+        writes=[[20, 0, _w("deposit", 10)], [1000, 1, _w("withdraw_if", 50)], [2200, 3, _w("withdraw_if", 40)],
+                [2210, 4, _w("withdraw_if", 30)]]),
     "join": dict(  # node 3 asks node 0 to join while 1 and 2 write; admitted by vote, starts from a snapshot
         n=3, spares=1, accounts={"acct": 100}, delay=_delay(4, 5, 7), drops=[], cut=None,
         hb=50, rtx=200, fetch_after=10, until=1200,
