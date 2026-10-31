@@ -6,6 +6,7 @@ the replicas take to agree. Only one withdrawal may survive the merge.
 import asyncio
 import os
 import pathlib
+import secrets
 import socket
 import subprocess
 import sys
@@ -61,12 +62,15 @@ async def main(exe):
     peers = ",".join(f"127.0.0.1:{p}" for p in ports)
     with tempfile.TemporaryDirectory(prefix="rfsa-partition-") as tmp:
         procs, clients, logs = [], [], []
+        key = os.path.join(tmp, "cluster.key")
+        with open(key, "w") as f:
+            f.write(secrets.token_hex(32))
         try:
             for i, port in enumerate(ports):
                 data = os.path.join(tmp, f"n{i}")
                 path = rf"\\.\pipe\rfsa-part-{port}" if os.name == "nt" else os.path.join(tmp, f"n{i}.sock")
-                args = ["--id", str(i), "--peers", peers, "--data", data, "--accounts", "Alice=0",
-                        "--socket", path, "--hb", "50"]
+                args = ["--id", str(i), "--peers", peers, "--data", data, "--key-file", key,
+                        "--accounts", "Alice=0", "--socket", path, "--hb", "50"]
                 logs.append(open(os.path.join(tmp, f"n{i}.log"), "w"))
                 procs.append(subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stderr=logs[-1]))
                 clients.append(await connect(path))

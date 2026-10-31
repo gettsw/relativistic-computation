@@ -1,10 +1,13 @@
 //! Daemon: one replica per process, peers over UDP, driven in real time by the core scheduler.
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
-//!               [--app bank] --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10]
+//!               --key-file cluster.key [--app bank] --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10]
 //!               [--socket PATH] [--checkpoint 30000] [--evict MS]
-//!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --accounts a=100,b=100 ...
+//!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --key-file cluster.key ...
 //!
+//! --key-file holds the cluster's shared secret (at least 16 bytes; surrounding whitespace is
+//! ignored, so `openssl rand -hex 32 > cluster.key` works): every node of a cluster needs the same
+//! one, and peer messages without its tag are dropped (see net.rs).
 //! --app picks the replicated application (src/apps, a sm::StateMachine): bank (the default; its
 //! accounts come from --accounts) or kv. Every node of a cluster must run the same one.
 //! --peers lists the founding nodes, this one included; a node's id is its position in the list.
@@ -55,7 +58,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon (--id N --peers ADDR,ADDR,... | --listen ADDR --join ADDR) --data DIR \
-                     ([--app bank] --accounts NAME=AMT,... | --app kv) [--hb MS] [--rtx MS] [--fetch-after MS] \
+                     --key-file PATH ([--app bank] --accounts NAME=AMT,... | --app kv) [--hb MS] [--rtx MS] [--fetch-after MS] \
                      [--socket PATH] [--checkpoint MS] [--evict MS]";
 
 enum App {
@@ -69,6 +72,7 @@ struct Config {
     listen: SocketAddr,
     join: Option<SocketAddr>,
     data: PathBuf,
+    key: Vec<u8>,
     socket: String,
     hb: f64,
     rtx: f64,
@@ -116,6 +120,11 @@ fn parse_args() -> Result<(Config, App), String> {
         a => return Err(format!("unknown --app {a}, want bank or kv")),
     };
     let data: PathBuf = get("data")?.into();
+    let key = std::fs::read(get("key-file")?).map_err(|e| format!("--key-file: {e}"))?;
+    let key = key.trim_ascii().to_vec();
+    if key.len() < 16 {
+        return Err("--key-file: the key must be at least 16 bytes (e.g. openssl rand -hex 32)".into());
+    }
     let socket = match m.get("socket") {
         Some(s) => s.clone(),
         None if cfg!(windows) => format!(r"\\.\pipe\rfsa-{}", listen.port()),
@@ -131,6 +140,7 @@ fn parse_args() -> Result<(Config, App), String> {
         listen,
         join,
         data,
+        key,
         socket,
         hb: ms("hb", 50.0)?,
         rtx: ms("rtx", 200.0)?,
@@ -199,7 +209,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
 
     let sock = Rc::new(UdpSocket::bind(cfg.listen).await?);
     let blocked = Rc::new(RefCell::new(HashSet::new()));
-    let net = UdpNet { sock: sock.clone(), blocked: blocked.clone() };
+    let net = UdpNet { sock: sock.clone(), blocked: blocked.clone(), key: net::peer_key(&cfg.key) };
     let (stream_tx, mut streams) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
     if cfg.evict.is_some() || node.joining.is_some() {
         net::listen_streams(cfg.listen, stream_tx).await?;

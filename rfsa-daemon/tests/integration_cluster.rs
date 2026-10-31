@@ -235,6 +235,50 @@ fn kv_register_races_partitions_and_joins() {
     assert_eq!(ds[0].state()["state"]["y"], "z");
 }
 
+/// Peer traffic needs the cluster key: a node with another key neither hears nor is heard, an
+/// unsealed hello and a --join with the wrong key admit no one, and no key at all won't start.
+#[test]
+fn peers_without_the_key_are_ignored() {
+    let (peers, dirs) = setup("auth", 4);
+    let addrs: Vec<&str> = peers.split(',').collect();
+    let founders = addrs[..3].join(",");
+    let wrong = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/wrong.key");
+    let other = ["--key-file", wrong];
+    let mut ds: Vec<Daemon> =
+        (0..3).map(|i| Daemon::spawn(i, &founders, &dirs[i], if i == 2 { &other } else { &[] })).collect();
+    ds[0].write("deposit", "a", 1);
+    ds[2].write("deposit", "b", 1);
+    // a stranger's hello is the one message a node takes from a non-member: unsealed, it's dropped
+    let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hello = json!({"Hello": raw.local_addr().unwrap().to_string()}).to_string();
+    raw.send_to(hello.as_bytes(), addrs[0]).unwrap();
+    let joiner = ["--listen", addrs[3], "--join", addrs[0], "--key-file", wrong];
+    let mut j = Daemon::spawn_args(&joiner, &dirs[3]);
+    sleep(Duration::from_millis(1500));
+
+    let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+    assert_eq!(s[0]["state"], json!({"a": 101, "b": 100}), "node 2's write got through");
+    assert_eq!(s[1]["state"], s[0]["state"]);
+    assert_eq!(s[2]["state"], json!({"a": 100, "b": 101}), "node 0's write reached node 2");
+    for x in &s {
+        assert_eq!(x["peers"], json!(addrs[..3]), "someone was admitted");
+        assert_eq!(x["epoch"], 0);
+    }
+    assert_eq!(j.state()["id"], Value::Null, "joined without the key");
+    j.shutdown();
+
+    // the same node with the right key catches up, so the silence above was the key
+    ds[2].shutdown();
+    ds[2] = Daemon::spawn(2, &founders, &dirs[2], &[]);
+    converge(&mut ds, 2, Duration::from_secs(2));
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
+        .args(["--id", "0", "--peers", addrs[0], "--data", dirs[0].to_str().unwrap(), "--accounts", "a=1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "started without --key-file");
+}
+
 #[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777

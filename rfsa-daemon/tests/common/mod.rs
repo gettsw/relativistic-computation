@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+/// The cluster key every test node gets unless its args name another --key-file.
+pub const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/cluster.key");
+
 pub struct Daemon {
     pub child: Child,
     stdin: ChildStdin,
@@ -21,11 +24,12 @@ impl Daemon {
         Self::spawn_args(&[&["--id", &id.to_string(), "--peers", peers], extra].concat(), data)
     }
 
-    /// A node with `args` (e.g. --listen ADDR --join ADDR) and the shared accounts and timings.
+    /// A node with `args` (e.g. --listen ADDR --join ADDR) and the shared key, accounts and timings.
     pub fn spawn_args(args: &[&str], data: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rfsa-daemon"))
             .args(["--data", data.to_str().unwrap()])
             .args(["--accounts", "a=100,b=100", "--hb", "50", "--rtx", "200", "--fetch-after", "10"])
+            .args(["--key-file", KEY])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

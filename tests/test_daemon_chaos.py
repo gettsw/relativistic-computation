@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import os
 import random
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -71,12 +72,15 @@ async def run(exe, profile, n, rate, secs, tmp):
     peers = ",".join(f"127.0.0.1:{p}" for p in ports)
     procs, clients, logs, subs = [], [], [], []
     seen, sent = {}, {}  # event id -> [delivery times]; event id -> write call time
+    key = os.path.join(tmp, "cluster.key")
+    with open(key, "w") as f:
+        f.write(secrets.token_hex(32))
     try:
         netem(PROFILES["calm"])
         for i in range(n):
             path = os.path.join(tmp, f"{n}{profile}{i}.sock")
             args = ["--id", str(i), "--peers", peers, "--data", os.path.join(tmp, f"{n}{profile}{i}"),
-                    "--accounts", "a=0,b=0", "--socket", path, "--hb", "50"]
+                    "--key-file", key, "--accounts", "a=0,b=0", "--socket", path, "--hb", "50"]
             logs.append(open(os.path.join(tmp, f"{n}{profile}{i}.log"), "w"))
             procs.append(subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stderr=logs[-1]))
             clients.append(await part.connect(path))

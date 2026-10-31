@@ -68,7 +68,8 @@ Environment notes for this Windows machine:
   - Each new address is appended to `peers`, so the newcomer gets the same id on every node.
   - The joiner refuses writes until a snapshot arrives.
   - The snapshot now carries `peers`.
-- **Messages from strangers.** A message from an address outside `peers` is dropped, except a `hello`, and a snapshot while the node is joining.
+- **Every peer message is sealed** (`net.rs`): a 32-byte HMAC-SHA256 tag under the cluster key (`--key-file`, required), over the sender's address, a newline, and the JSON. `decode` checks the tag before parsing, for UDP and the TCP snapshot path alike, so a member can't be impersonated by another key holder from a different address either. This is transport only: event ids, the core and the contract are untouched.
+- **Messages from strangers.** A sealed message from an address outside `peers` is dropped, except a `hello`, and a snapshot while the node is joining.
 - **`deliver` counts votes first.** It tallies votes before delivering an event whose author is unknown, because the votes admitting that author can arrive in the same batch.
 - **Event payloads stay `serde_json::Value`.** An event id is the hash of its canonical JSON, so the payload is kept in the form that gets hashed. The typed `S::Operation` is parsed once on delivery (`Ledger::add`) and on decode. The client's write is parsed, checked against the checkpoint (`StateMachine::check`) and re-serialized before it is emitted, so every node parses exactly what was hashed.
 - **`apply` returning Err is a no-op, not a failure.** Every replica gets the same Err, so the operation stays in the order with no effect. Peers' operations skip `check`, so `apply` has to reject anything it can't handle; the bank ledger runs `check` inside `apply`.
@@ -86,7 +87,7 @@ Environment notes for this Windows machine:
   - departed nodes stay in `peers`, marked out;
   - an epoch in which members disagree (one votes add, another votes evict) stalls further changes, though writes keep working;
   - `--join` is ignored once `state.json` exists.
-- **No authentication.** Peers trust each other's addresses, and anyone can send a hello.
+- **Peer traffic is authenticated, not encrypted, and not replay-protected.** A single cluster-wide pre-shared key: whoever holds it is a member-to-be, and a key change means restarting every node. A captured message can be replayed from the same address; events are deduplicated, but an old frontier advert or hello is accepted again. Encryption is left to the network (WireGuard, IPsec).
 - **Weak Raft baseline:** no batching, PreVote or CheckQuorum in `jitter_test.py`. The read baselines in `clock_chaos.py` add PreVote.
 - **An evicted node that never returns** leaves its void gap open. Peers then keep fetching the parents of the few of its voided events they hold pending. Once a node votes back in, those events are dropped (RESULTS.md section 14).
 - **Applications are compiled in.** The host loop lives in `main.rs`, which picks an application with `--app`. An out-of-tree application would need the host moved into the library.
@@ -98,4 +99,4 @@ Environment notes for this Windows machine:
 2. **Gossip instead of all-to-all frontier adverts and syncs.** This is the main scaling cost, and the "flat per-node bandwidth" goal is still unmet.
 3. **Recover from a stalled epoch.** For example, a timeout after which members re-vote on the lowest-id member's change.
 4. **Remove departed nodes from `peers` for good**, once they are out and stable. That step could also drop a departed node's pending voided events, which nothing else drops while its gap stays open.
-5. **Authenticate peers**, for example with pre-shared keys or mTLS on the TCP snapshot path.
+5. **Harden peer security**: replay protection (a per-sender counter or timestamp inside the tag), encryption (an AEAD such as ChaCha20-Poly1305 in place of the HMAC), and per-node keys so one node's key can be revoked without rotating everyone's.
