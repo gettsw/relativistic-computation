@@ -38,9 +38,13 @@
             installs it and votes itself back in; members second that vote, and until the decision
             the server and the seconders keep holding events for it. A node that has folded further
             than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards, and
-            others' events it held that the snapshot lacks are offered again after it installs (it
-            may have advertised them, and peers may have folded them on the strength of that).
-            Its writes past the cut are gone once its vote back in arrives: settled everywhere
+            events it held that the snapshot lacks are offered again after it installs (it may have
+            advertised them, and peers may have folded them on the strength of that): others', and
+            its own votes. Its writes past the cut are gone once its vote back in arrives: settled
+            everywhere. An evicted node refuses writes until it is back in, so its next write
+            descends from every staying member's vote, and so from all each had folded by then;
+            after voting, a member folds nothing the returning node hasn't seen until the epoch
+            ends. A node's vote in an epoch is its vote event: a restarted node doesn't vote again
   join      a new node knows only a seed's address and has no id. It sends "hello" (its address)
             until it holds a snapshot. Members pass the hello to the sponsor, the lowest-id member,
             which votes to add the address ({"op": "evict", ..., "add": [addr]}, out unchanged);
@@ -53,7 +57,8 @@
             member it needs who voted otherwise, and too few members are left to vote for a new
             one. Votes are final, so once dead it stays dead, and dead excludes decided. Every node
             then moves to the next epoch with no change. A member whose vote was not the lowest-id
-            voter's waits DEFER adverts before proposing again, so the same race doesn't repeat.
+            voter's waits DEFER adverts before proposing again, so the same race doesn't repeat;
+            nodes asking back in ask again in id order, DEFER adverts apart.
             Seconding comes first: a member seconds an open admission or return unless a member it
             needs has been quiet for QUIET * t_evict (its vote may never come), and an eviction of
             nodes it also finds silent. Failing that, it votes out the members silent for t_evict,
@@ -89,6 +94,12 @@ RETIRED = 1 << 53  # a retired node's void gap ends here: it never comes back un
 
 def quorum(n):
     return n // 2 + 1  # any two quorums share a node
+
+
+def change(ev):
+    """What a vote proposes: the next out-set, the addresses to admit, the out nodes to retire."""
+    return (frozenset(j for j, _ in ev.payload["out"]), tuple(ev.payload.get("add", ())),
+            frozenset(ev.payload.get("retire", ())))
 
 
 REF = 12  # bytes for a reference's [author, seq, height], next to its id
@@ -161,6 +172,7 @@ class Node:
         self.my_vote = None                # (out, add, retire) this node voted for in the current epoch
         self.outed = {}                    # out node -> when this node saw it voted out
         self.defer = 0                     # adverts left before it may propose again (dead epochs)
+        self.reask = False                 # evicted, asking back in: ask again once defer runs out
         self.pinned, self.served = set(), {}  # evicted peers sent a snapshot; when
         self.void = {}                     # author -> [[lo, hi, epoch]]: seqs lo < s < hi are no-ops
 
@@ -174,6 +186,8 @@ class Node:
         cl.net.send(lambda m: cl.nodes[dst].on_msg(src, kind, m), msg, int(self.addr), dst, size, kind)
 
     def emit(self, payload):
+        if self.i in self.out and payload.get("op") != "evict":
+            return  # evicted: writes are refused until it is back in (so is a daemon's ingress)
         self.seq += 1
         parents = sorted(self.tips)
         height = 1 + max((r[2] for r in self.tips.values()), default=0)
@@ -189,6 +203,10 @@ class Node:
             self.send_to(self.joining, "hello", self.addr, len(self.addr) + 8)
             return
         self.defer = max(0, self.defer - 1)
+        if self.reask and not self.defer:
+            self.reask = False
+            if self.i in self.out and self.my_vote is None:
+                self.vote(self.out - {self.i})
         tips = [[t, *r] for t, r in self.tips.items()]
         for j in range(self.n):
             if j != self.i:
@@ -251,8 +269,7 @@ class Node:
         the sponsor's vote to add a node."""
         while True:
             vs = self.votes.get(self.epoch, {})
-            keys = {v: (frozenset(j for j, _ in ev.payload["out"]), tuple(ev.payload.get("add", ())),
-                        frozenset(ev.payload.get("retire", ()))) for v, ev in vs.items()}
+            keys = {v: change(ev) for v, ev in vs.items()}
             mem = self.members()
             won = next((k for k in keys.values() if len([j for j in mem if j not in k[0]]) >= quorum(len(mem))
                         and all(keys.get(j) == k for j in mem if j not in k[0])), None)
@@ -285,15 +302,22 @@ class Node:
         return all(lost(k) for k in keys.values()) and len([j for j in mem if j not in keys]) < quorum(len(mem))
 
     def die(self, keys, mem):
-        """Move on from a dead epoch with no change. A node asking back in asks again."""
+        """Move on from a dead epoch with no change. A node asking back in asks again: the lowest-id
+        one at once, each other one DEFER adverts later per place behind it, so members second the
+        first one's vote before the others' arrive and two returns don't split the epoch again."""
         self.cl.stats["dead_epochs"] += 1
         lead = keys[min(v for v in keys if v in mem)] if any(v in mem for v in keys) else None
         mine, back = self.my_vote, (frozenset(self.out - {self.i}), (), frozenset())
+        askers = sorted(v for v in keys if v in self.out and keys[v] == (frozenset(self.out - {v}), (), frozenset()))
         self.votes.pop(self.epoch, None)
         self.epoch, self.my_vote = self.epoch + 1, None
         self.defer = DEFER if mine is not None and mine != lead else 0
         if self.i in self.out and mine == back:
-            self.vote(self.out - {self.i})
+            place = askers.index(self.i) if self.i in askers else 0
+            if place:
+                self.defer, self.reask = DEFER * place, True
+            else:
+                self.vote(self.out - {self.i})
 
     def decide(self, key, vs):
         out, add, retire = key
@@ -399,12 +423,14 @@ class Node:
         if self.i not in snap["out"] or snap["epoch"] < self.epoch or (self.i in self.out and self.my_vote is not None):
             return
         self.install(snap)
-        self.vote(self.out - {self.i})
+        if self.my_vote is None:  # else the snapshot holds this node's vote for its epoch already
+            self.vote(self.out - {self.i})
 
     def install(self, snap):
-        """Take a member's state. Others' events this node held that the snapshot lacks are offered
-        again afterwards: it may have advertised them already, and peers may have folded them since.
-        Its own writes the snapshot lacks are past its cut: void, and gone once it is back."""
+        """Take a member's state. Events this node held that the snapshot lacks are offered again
+        afterwards: it may have advertised them already, and peers may have folded them since. That
+        includes its own votes (peers count them, and its next event must descend from them), but
+        not its own writes: those are past its cut, void, and gone once it is back."""
         self.cl.stats["installs"] += 1
         held = sorted([*self.store.values(), *self.pending.values()], key=lambda e: (e.height, e.author, e.id))
         self.peers, self.n = list(snap["peers"]), len(snap["peers"])
@@ -430,10 +456,11 @@ class Node:
         self.max_h, self.top = snap["max_h"], list(snap["top"])
         self.pending, self.waiting, self.requested = {}, defaultdict(list), {}
         self.known = [set() for _ in range(self.n)]
-        self.my_vote, self.pinned, self.heard = None, set(), [self.cl.sim.t] * self.n
-        self.defer, self.outed = 0, {j: self.cl.sim.t for j in self.out}
+        own = self.votes.get(self.epoch, {}).get(self.i)
+        self.my_vote, self.pinned, self.heard = own and change(own), set(), [self.cl.sim.t] * self.n
+        self.defer, self.reask, self.outed = 0, False, {j: self.cl.sim.t for j in self.out}
         for ev in held:
-            if (ev.author != self.i and ev.id not in self.store and ev.id not in self.pending
+            if ((ev.author != self.i or ev.payload.get("op") == "evict") and ev.id not in self.store and ev.id not in self.pending
                     and not self.settled(ev.id, ev.ref())):
                 self.cl.stats["kept_events"] += 1
                 missing = self.missing(ev)
@@ -571,6 +598,8 @@ class Node:
             self.ledger.add(ev)
             if ev.payload.get("op") == "evict":
                 self.votes.setdefault(ev.payload["epoch"], {})[ev.author] = ev
+                if ev.author == self.i and ev.payload["epoch"] == self.epoch:
+                    self.my_vote = change(ev)  # also when replayed: a restarted node never votes twice
                 for g in self.void.get(ev.author, []):  # its first vote after eviction: back in
                     if g[1] is None and ev.payload["epoch"] > g[2]:
                         g[1] = ev.seq
@@ -604,7 +633,7 @@ class Node:
             if not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
                 break
             self.ledger.fold(eid)
-            self.fseq[ev.author] = ev.seq  # in seq order: each of an author's events descends from the last
+            self.fseq[ev.author] = max(self.fseq.get(ev.author, 0), ev.seq)  # each of an author's events descends from the last
             self.cl.stats["fold_lag_h"].append(self.max_h - ent[0])  # how far behind the frontier
             for k in self.known:
                 k.discard(eid)
