@@ -66,3 +66,71 @@ def test_membership_settles_however_votes_race(seed):
     assert a.out == {dead} and len(a.peers) == N + SPARES
     assert all(not nd.votes.get(nd.epoch) and nd.my_vote is None for nd in live), "an epoch is still open"
     assert all(nd.balances() == a.balances() and not nd.ledger.live for nd in live)
+
+
+class Links:
+    """Scripted network: delay(src, dst) ms plus an optional random extra, unless cut(src, dst, t)."""
+
+    def __init__(self, sim, delay, cut=lambda s, d, t: False, extra=lambda: 0.0):
+        self.sim, self.delay, self.cut, self.extra = sim, delay, cut, extra
+
+    def send(self, deliver, msg, src, dst, size, kind):
+        if not self.cut(src, dst, self.sim.t):
+            self.sim.at(self.delay(src, dst) + self.extra(), lambda: deliver(msg))
+
+
+def two_return(load, extra=lambda: 0.0):
+    """Nodes 3 and 4 are cut off together and voted out, then both ask back in at once. Node 3 is
+    near nodes 0 and 1 and far from 2; node 4 the other way round, so members see their votes in
+    different orders."""
+    far = {(3, 2), (2, 3), (4, 0), (4, 1), (0, 4), (1, 4)}
+    sim = Sim()
+    net = Links(sim, lambda s, d: 40 if (s, d) in far else 5,
+                lambda s, d, t: 100 <= t < 1500 and (s in (3, 4)) != (d in (3, 4)), extra)
+    cl = Cluster(5, sim, net, BankLedger({"a": 100}), fetch_after=10, rtx=200, t_evict=300)
+    cl.start(50, [(i, 25 + i) for i in range(5)])
+    for t in range(10, load, 100):
+        sim.at(t, lambda: cl.nodes[0].emit({"op": "deposit", "acct": "a", "amt": 1}))
+    sim.run(load + 5000)  # then calm
+    return cl
+
+
+def settled(cl):
+    a = cl.nodes[0]
+    return all(nd.out == set() and nd.epoch == a.epoch and nd.balances() == a.balances() for nd in cl.nodes)
+
+
+def test_two_nodes_asking_back_in_at_once_both_get_back():
+    """Members split between the two votes, so the epoch dies. Both used to ask again at once and
+    split the next one too, for good (2,078 dead epochs in 20 s); now the lower id asks first."""
+    cl = two_return(5000)
+    assert settled(cl), [(nd.epoch, sorted(nd.out)) for nd in cl.nodes]
+    assert cl.stats["dead_epochs"] < 10
+
+
+def test_a_snapshot_does_not_drop_the_nodes_own_votes():
+    """With jitter, node 4 votes in an epoch that a member has already decided, and installs that
+    member's snapshot, sent before the vote existed. It used to drop the vote; peers had folded
+    it, so node 4 fetched it for ever, and folding stopped on every node."""
+    rng = random.Random(5)
+    cl = two_return(20_000, lambda: rng.expovariate(1 / 10))
+    assert settled(cl) and not any(nd.ledger.live for nd in cl.nodes), [(nd.epoch, len(nd.ledger.live)) for nd in cl.nodes]
+
+
+def test_an_evicted_node_cannot_write_below_a_checkpoint():
+    """Node 2 is voted out, installs a snapshot and asks back in; node 1 folds a withdrawal before
+    it hears of that vote. A write node 2 tried meanwhile would sort below the withdrawal, and
+    node 1 would apply the pair in the other order from everyone else. Node 2 refuses it."""
+    def cut(s, d, t):
+        return (100 <= t < 600 and 2 in (s, d) or 610 <= t < 800 and (s, d) == (2, 0)
+                or 100 <= t < 850 and {s, d} == {1, 2})
+
+    sim = Sim()
+    cl = Cluster(3, sim, Links(sim, lambda s, d: 5, cut), BankLedger({"a": 100}), fetch_after=10, rtx=200, t_evict=300)
+    cl.start(50, [(i, 25 + i) for i in range(3)])
+    w = lambda op, amt: {"op": op, "acct": "a", "amt": amt}  # noqa: E731
+    for t, i, p in [(20, 0, w("deposit", 10)), (608, 1, w("deposit", 1)), (609, 1, w("deposit", 1)),
+                    (610, 1, w("withdraw_if", 70)), (615, 2, w("withdraw_if", 50))]:
+        sim.at(t, lambda i=i, p=p: cl.nodes[i].emit(p))
+    sim.run(3000)
+    assert all(nd.ledger.base == {"a": 42} and not nd.ledger.live for nd in cl.nodes), [nd.ledger.base for nd in cl.nodes]
