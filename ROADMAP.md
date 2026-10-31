@@ -294,7 +294,9 @@ agreement passed. It found two harness bugs, now fixed: the job ran Python 3.9 (
 load), where a lock made before the event loop starts breaks on first contention, which silently
 killed the load and checkpoint-watching tasks; and through `ssh -L` a reconnect succeeded before the restarted
 daemon listened. A harness task that dies is now a failed check, and the job script prefers
-`python3.11`.
+`python3.11`. The second smoke run (Python 3.11.10, nodes c032, c035, c037) passed: two fault
+cycles, 19 checks, 0 failures, writes at every check (31–47 around the quick `kill -9`, whose hold
+is 0.6–1.5 s; about 22,600 around each replacement).
 
 **Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines, with
 `--retire` well above the longest fault (the harness holds faults up to 90 s). Over WireGuard with
