@@ -255,6 +255,8 @@ pub struct Node<S: StateMachine> {
     #[serde(default)]
     defer: u32, // adverts left before it may propose again (dead epochs)
     #[serde(default)]
+    reask: bool, // evicted, asking back in: ask again once defer runs out
+    #[serde(default)]
     fseq: BTreeMap<usize, u64>, // author -> highest seq folded here
 }
 
@@ -290,6 +292,7 @@ impl<S: StateMachine> Node<S> {
             served: BTreeMap::new(),
             void: BTreeMap::new(),
             defer: 0,
+            reask: false,
             fseq: BTreeMap::new(),
         }
     }
@@ -332,9 +335,11 @@ impl<S: StateMachine> Node<S> {
                 self.compact(cx);
                 cx.sim.at(50.0, Action::Compact(i));
             }
-            Action::Emit(_, payload) => {
+            // evicted: writes are refused until it is back in, as the ingress refuses them
+            Action::Emit(_, payload) if !self.out.contains(&self.i) || payload["op"] == "evict" => {
                 self.emit(payload, cx);
             }
+            Action::Emit(..) => {}
             Action::Deliver { src, msg, .. } => self.on_msg(src, msg, cx),
             Action::Fetch { pid, target, .. } => self.fetch(pid, target, cx),
             Action::Sync { src, tips, .. } => self.sync(src, tips, cx),
@@ -389,6 +394,13 @@ impl<S: StateMachine> Node<S> {
             return;
         }
         self.defer = self.defer.saturating_sub(1);
+        if self.reask && self.defer == 0 {
+            self.reask = false;
+            if self.out.contains(&self.i) && self.my_vote.is_none() {
+                let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
+                self.vote((back, vec![], BTreeSet::new()), cx);
+            }
+        }
         let tips = self.tips.clone();
         for j in (0..self.n).filter(|&j| j != self.i) {
             self.send(j, Msg::Frontier(tips.clone()), (HASH + REF) * tips.len() + 8, cx);
@@ -516,7 +528,9 @@ impl<S: StateMachine> Node<S> {
         keys.values().all(lost) && mem.iter().filter(|j| !keys.contains_key(j)).count() < quorum(mem.len())
     }
 
-    /// Move on from a dead epoch with no change. A node asking back in asks again.
+    /// Move on from a dead epoch with no change. A node asking back in asks again: the lowest-id
+    /// one at once, each other one DEFER adverts later per place behind it, so members second the
+    /// first one's vote before the others' arrive and two returns don't split the epoch again.
     fn die(&mut self, keys: &BTreeMap<usize, Change>, mem: &[usize], cx: &mut Ctx) {
         cx.stats.inc("dead_epochs", 1);
         let lead = keys.iter().find(|(v, _)| mem.contains(v)).map(|(_, k)| k.clone());
@@ -524,11 +538,22 @@ impl<S: StateMachine> Node<S> {
         let mut rest = self.out.clone();
         rest.remove(&self.i);
         let back = (rest, vec![], BTreeSet::new());
+        let askers: Vec<usize> = (keys.iter())
+            .filter(|(v, k)| {
+                let mut rest = self.out.clone();
+                rest.remove(v);
+                self.out.contains(v) && *k == &(rest, vec![], BTreeSet::new())
+            })
+            .map(|(&v, _)| v)
+            .collect(); // ascending: keys is a BTreeMap
         self.votes.remove(&self.epoch);
         self.epoch += 1;
         self.defer = if mine.is_some() && mine != lead { DEFER } else { 0 };
         if self.out.contains(&self.i) && mine.as_ref() == Some(&back) {
-            self.vote(back, cx);
+            match askers.iter().position(|&v| v == self.i).unwrap_or(0) {
+                0 => self.vote(back, cx),
+                place => (self.defer, self.reask) = (DEFER * place as u32, true),
+            }
         }
     }
 
@@ -690,6 +715,7 @@ impl<S: StateMachine> Node<S> {
             || snap.epoch < self.epoch
             || (self.out.contains(&self.i) && self.my_vote.is_some())
             || !self.install(snap, cx)
+            || self.my_vote.is_some() // the snapshot holds this node's vote for its epoch already
         {
             return;
         }
@@ -697,10 +723,11 @@ impl<S: StateMachine> Node<S> {
         self.vote((back, vec![], BTreeSet::new()), cx);
     }
 
-    /// False, changing nothing, if the application can't restore the snapshot's state. Others'
-    /// events this node held that the snapshot lacks are offered again afterwards: it may have
-    /// advertised them already, and peers may have folded them since. Its own writes the snapshot
-    /// lacks are past its cut: void, and gone once it is back.
+    /// False, changing nothing, if the application can't restore the snapshot's state. Events
+    /// this node held that the snapshot lacks are offered again afterwards: it may have advertised
+    /// them already, and peers may have folded them since. That includes its own votes (peers
+    /// count them, and its next event must descend from them), but not its own writes: those are
+    /// past its cut, void, and gone once it is back.
     fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
         let mine = self.ledger.folded > snap.folded; // this node has folded further: keep its checkpoint
         if !mine {
@@ -749,13 +776,14 @@ impl<S: StateMachine> Node<S> {
         self.waiting.clear();
         self.requested.clear();
         self.known = vec![HashSet::new(); self.n];
-        self.my_vote = None;
+        self.my_vote = self.votes.get(&self.epoch).and_then(|vs| vs.get(&self.i)).map(vote_change);
         self.pinned.clear();
         self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
-        self.defer = 0;
+        (self.defer, self.reask) = (0, false);
         self.outed = self.out.iter().map(|&j| (j, cx.sim.t)).collect();
         for ev in held {
-            if ev.author == self.i || self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
+            if (ev.author == self.i && ev.payload["op"] != "evict")
+                || self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
                 continue;
             }
             cx.stats.inc("kept_events", 1);
@@ -935,6 +963,10 @@ impl<S: StateMachine> Node<S> {
             if ev.payload["op"] == "evict" {
                 let k = ev.payload["epoch"].as_u64().unwrap_or(0);
                 self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+                if ev.author == self.i && k == self.epoch {
+                    // also when replayed: a restarted node never votes twice
+                    self.my_vote = Some(vote_change(&ev));
+                }
                 for g in self.void.get_mut(&ev.author).into_iter().flatten() {
                     if g.1.is_none() && k > g.2 {
                         g.1 = Some(ev.seq); // its first vote after eviction: back in
@@ -987,7 +1019,8 @@ impl<S: StateMachine> Node<S> {
                 break;
             }
             self.ledger.fold(&eid);
-            self.fseq.insert(author, seq); // in seq order: each of an author's events descends from the last
+            let f = self.fseq.entry(author).or_default();
+            *f = (*f).max(seq); // each of an author's events descends from the last
             cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
             for k in &mut self.known {
                 k.remove(&eid);

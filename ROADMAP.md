@@ -129,6 +129,24 @@ member who voted otherwise, and fewer than a quorum of members are left to vote 
   node: a divergence, found by the gate.
 - **The simulator read a message's sender id on arrival, not on sending.** Rust was right.
 
+**Found by an independent review, fixed** (each with a test in `test_membership_races.py`):
+- **An evicted node could write in the simulator.** The daemon's ingress refuses writes until a
+  node is back in, but the reference didn't. A write made there between asking back in and being
+  readmitted sorted below what a member had folded meanwhile, and two members applied a pair of
+  withdrawals in opposite orders. The reference now refuses those writes too.
+- **A restarted voter forgot its vote.** `my_vote` was saved only with `state.json`, so after a
+  `kill -9` between checkpoints the vote came back from the log but the node didn't know it had
+  voted. It could then fold past what a returning node hadn't seen, or vote twice. A node's vote
+  in an epoch is now taken from its vote event, whenever that is delivered.
+- **A snapshot could drop the node's own vote.** A node asking back in installed a snapshot sent
+  before its latest vote existed, and discarded the vote. Peers had folded it, so the node
+  fetched it for ever and folding stopped on every node. Installing now offers the node's own
+  votes again, as it does others' events.
+- **Two nodes asking back in at once could kill epochs for good.** Members split between the two
+  votes every epoch (2,078 dead epochs in 20 s in one run). After a dead epoch the askers now ask
+  again in id order, 3 adverts apart. Contract scenarios `two-rejoin` and `rejoin-own-vote` cover
+  both paths in the Rust port.
+
 **Still open: a member dies mid-vote.** It dies after every other member has voted for a change
 that needs its vote, so the epoch can't be shown dead. The dead member may even have decided that
 change before dying, so the survivors can't safely move on by any rule that only looks at the
