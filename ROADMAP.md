@@ -29,7 +29,7 @@ in `contract_golden.json`, and the sizes include that work.
 | 2 | Membership rounds can stall | **mostly done**: dead epochs; a death mid-vote still hangs | M | yes |
 | 3 | Departed nodes never leave `peers` | **done**: `--retire MS` | S–M | yes |
 | 7 | Answers can change | **done**: `status`, `final()`, feed notices | M | yes |
-| 1 | No encryption | **accept** on a trusted net, document it; native encryption later | S now | no |
+| 1 | No encryption | **done**: deployment guide (WireGuard), replays checked; native encryption later | S now | no |
 | 4 | Never run on real hardware | **fix now**: soak test, the milestone's exit gate | L | yes (it is the gate) |
 | 5 | Latency misses its target | **measure in the soak**, tune only if it misses there | S–M | no |
 | 6 | All-to-all scaling | **later**: gossip when the target grows past about 20 nodes | L | no |
@@ -195,20 +195,28 @@ trade. What was missing is a way for an application to see it.
 Left out: a write reply carrying the tentative outcome. Computing it means replaying the unstable
 ops on every write; `status` does that only when asked.
 
-## 1. No encryption (accept on a trusted network)
+## 1. No encryption (done for this milestone: documented, not built)
 
-**Decision.** For this milestone, confidentiality comes from the network: deploy on a private
-LAN or VPC, or join hosts with WireGuard. PR #3's cluster-key HMAC keeps a stranger on that network
-from injecting or altering events. Native encryption is not built now.
+Confidentiality comes from the network. The README's new "Deploying on several computers" section
+covers a WireGuard tunnel between the computers, a firewall that opens the RFSA port on the tunnel
+only, the daemon flags, key handling and replacing a computer. PR #3's cluster key keeps strangers
+from talking to the cluster.
 
-**Work now (S):** a "Deploying" section in the README that states the requirement, gives a
-WireGuard example for the soak hosts, and says what HMAC does and doesn't cover. It authenticates;
-it doesn't hide data or stop replays of old messages. Check whether a replayed message can do harm
-beyond what the protocol already deduplicates, and record the answer.
+**Replays, checked.** A captured message can be replayed, since there is no nonce or clock in the
+tag. By message:
+- **events:** named by their hash, so a replay is deduplicated or settled;
+- **frontier adverts:** an old one only repeats what that peer did hold;
+- **old snapshots:** refused by epoch, or unable to move a checkpoint back;
+- **sync requests:** each replay is answered again, costing bandwidth;
+- **join requests:** a replayed hello can admit a computer that never shows up, until it is voted
+  out.
 
-**Later, if an untrusted network is ever a target:** use the Noise protocol (for example `snow`,
-pattern `KK` with a static key per node) over the existing UDP and TCP paths. Noise suits UDP better
-than DTLS and replaces the shared cluster key with per-node keys. Size M–L, including key
+So replays can't change data, only cost traffic and membership churn. WireGuard rules them out
+from outside the tunnel. Recorded in the README's limits.
+
+**Later, if an untrusted network is ever a target:** the Noise protocol (for example `snow`,
+pattern `KK`, one static key per node) over the existing UDP and TCP paths. It would replace the
+shared cluster key with per-node keys and add replay protection. Size M–L, including key
 distribution and rotation.
 
 ## 4. Never run on real hardware (soak test, the exit gate)
@@ -306,7 +314,7 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 - [x] 2: dead epochs; `stall-revote` scenario (a death mid-vote still hangs: quorum protocol, later)
 - [x] 3: retire departed nodes (`--retire`); `retire` scenario
 - [x] 7: `status`, change and final events, client `final()`
-- [ ] 1: README "Deploying" section (WireGuard, what HMAC covers)
+- [x] 1: README "Deploying" section (WireGuard, what HMAC covers, replays)
 - [ ] 4: soak harness; two clean 72-hour runs; RESULTS.md section 15
 - [ ] 5: real-hardware latency recorded; tuned only if p99 at 5% loss is over 700 ms
 - [ ] README "Current limitations" rewritten against the result

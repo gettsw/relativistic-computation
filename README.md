@@ -233,10 +233,14 @@ other computer had received it yet.
 - **Computers prove membership with a shared key, but traffic is not encrypted.** Every message
   between computers carries an HMAC-SHA256 tag made with the cluster key (`--key-file`), and
   anything without a valid tag is dropped, so only computers holding the key can join or talk to
-  the cluster. But anyone on the network can read the traffic, and could replay a message they
-  captured (harmless for events, which are deduplicated, but a replayed old message is accepted).
+  the cluster. But anyone on the network can read the traffic, and can replay a message they
+  captured. Replays can't change the data (events are named by their hash and deduplicated, old
+  frontier notes only repeat what was true, and an old snapshot is refused or can't move a
+  checkpoint back), but they can cost bandwidth (each replayed sync request is answered again) and
+  a replayed join request can admit a computer that never shows up, until it is voted out.
   Anyone holding the key is a full member: keep it secret, and change it on every computer at once
-  (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard.
+  (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard
+  ([Deploying on several computers](#deploying-on-several-computers)).
 - **No rolling upgrades.** Each reference to an event now carries its author, sequence number and
   height beside its id, so computers on this version can't talk to earlier ones, and an earlier
   `state.json` won't load. Upgrade every computer at once, starting from empty `--data` folders.
@@ -323,6 +327,57 @@ then send its operations with `write_op`:
 await node0.write_op({"op": "put", "key": "color", "val": "blue"})
 await node0.write_op({"op": "cas", "key": "leader", "expect": None, "val": "node0"})  # only if absent
 ```
+
+## Deploying on several computers
+
+RFSA is built for a small cluster (3 to 7 computers) on a network you trust. The cluster key keeps
+outsiders from talking to it, but traffic is readable, so put the computers on a private network:
+a LAN or cloud VPC you control, or a WireGuard tunnel between them. WireGuard also hides replays
+from anyone outside the tunnel.
+
+**1. A WireGuard tunnel** (one interface per computer; repeat the `[Peer]` block for each other
+computer). On computer 1:
+
+```ini
+# /etc/wireguard/wg0.conf
+[Interface]
+Address = 10.10.0.1/24
+ListenPort = 51820
+PrivateKey = <computer 1's private key>   # wg genkey | tee private.key | wg pubkey > public.key
+
+[Peer]
+PublicKey = <computer 2's public key>
+Endpoint = 192.0.2.2:51820
+AllowedIPs = 10.10.0.2/32
+PersistentKeepalive = 25
+```
+
+```bash
+sudo wg-quick up wg0
+```
+
+**2. Open the RFSA port on the tunnel only.** Each computer uses one port for UDP, and with
+`--evict` or `--join` for TCP as well (big snapshots):
+
+```bash
+sudo ufw allow in on wg0 to any port 7000 proto udp && sudo ufw allow in on wg0 to any port 7000 proto tcp
+```
+
+**3. Start each computer on its tunnel address**, with the same key, peers and accounts everywhere.
+`--evict` lets the others carry on without a computer that has gone silent, and `--retire` drops a
+computer that stays gone, so it can be replaced:
+
+```bash
+rfsa-daemon --id 0 --peers 10.10.0.1:7000,10.10.0.2:7000,10.10.0.3:7000 --data /var/lib/rfsa   --key-file /etc/rfsa/cluster.key --accounts alice=100,bob=100 --evict 3000 --retire 600000
+```
+
+Copy the key file to each computer over a channel you trust (it is a full member's credential),
+readable only by the account the daemon runs as. Clients talk to their own computer's daemon
+through the local socket in `--data` (or the named pipe on Windows), never over the network.
+
+**Replacing a computer.** If one dies for good, the others vote it out after `--evict` and retire
+it after `--retire`. Start the new machine with `--listen` (any address, the old one included) and
+`--join` pointing at a running computer, and an empty `--data`.
 
 ## Plugging in your own application
 
