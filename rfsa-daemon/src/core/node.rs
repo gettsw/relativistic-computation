@@ -182,6 +182,20 @@ impl<S: StateMachine> Cluster<S> {
     }
 }
 
+/// A state.json written before heights were kept lists bare ids: their heights are unknown.
+fn ids_or_heights<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        Heights(HashMap<String, u64>),
+        Ids(Vec<String>),
+    }
+    Ok(match Form::deserialize(d)? {
+        Form::Heights(m) => m,
+        Form::Ids(v) => v.into_iter().map(|id| (id, 0)).collect(),
+    })
+}
+
 fn never_synced() -> f64 {
     -1e9
 }
@@ -199,7 +213,8 @@ pub struct Node<S: StateMachine> {
     pub joining: Option<String>, // a seed's address, until this new node holds a snapshot
     pub store: HashMap<String, (u64, CausalEvent)>, // id -> (insertion no., event) until stable
     stored: u64,
-    pub delivered: HashSet<String>,
+    #[serde(deserialize_with = "ids_or_heights")]
+    pub delivered: HashMap<String, u64>, // id -> height; 0 if unknown (delivered before a snapshot)
     pub pending: HashMap<String, CausalEvent>,
     waiting: HashMap<String, Vec<String>>, // missing parent id -> waiting child ids
     requested: HashMap<String, u32>,       // missing id -> fetch attempts so far
@@ -243,7 +258,7 @@ impl<S: StateMachine> Node<S> {
             joining: None,
             store: HashMap::new(),
             stored: 0,
-            delivered: HashSet::new(),
+            delivered: HashMap::new(),
             pending: HashMap::new(),
             waiting: HashMap::new(),
             requested: HashMap::new(),
@@ -328,7 +343,7 @@ impl<S: StateMachine> Node<S> {
         if ev.author == self.i {
             self.seq = self.seq.max(ev.seq);
         }
-        if !self.delivered.contains(&ev.id) && ev.parents.iter().all(|p| self.delivered.contains(p)) {
+        if !self.delivered.contains_key(&ev.id) && ev.parents.iter().all(|p| self.delivered.contains_key(p)) {
             self.deliver(ev, cx);
         }
     }
@@ -516,7 +531,7 @@ impl<S: StateMachine> Node<S> {
         cx.stats.inc("snapshots", 1);
         let mut store: Vec<&(u64, CausalEvent)> = self.store.values().collect();
         store.sort_by_key(|(no, _)| *no);
-        let mut delivered: Vec<String> = self.delivered.iter().cloned().collect();
+        let mut delivered: Vec<String> = self.delivered.keys().cloned().collect();
         delivered.sort();
         let snap = Snapshot {
             epoch: self.epoch,
@@ -598,7 +613,11 @@ impl<S: StateMachine> Node<S> {
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
         }
-        self.delivered = snap.delivered.into_iter().collect();
+        self.delivered = snap.delivered.into_iter().map(|id| (id, 0)).collect();
+        let known = self.store.values().map(|(_, e)| (&e.id, e.height)).chain(snap.tips.iter().map(|(id, h)| (id, *h)));
+        for (id, h) in known {
+            self.delivered.insert(id.clone(), h);
+        }
         self.tips = snap.tips;
         self.max_h = snap.max_h;
         self.top = snap.top;
@@ -652,14 +671,14 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn on_event(&mut self, ev: CausalEvent, src: usize, kind: &str, cx: &mut Ctx) {
-        if self.delivered.contains(&ev.id) || self.pending.contains_key(&ev.id) {
+        if self.delivered.contains_key(&ev.id) || self.pending.contains_key(&ev.id) {
             cx.stats.inc(&format!("dup_{kind}"), 1);
             return;
         }
         if let Some(a) = self.requested.remove(&ev.id) {
             cx.stats.attempts.push(a);
         }
-        let missing: Vec<String> = ev.parents.iter().filter(|p| !self.delivered.contains(*p)).cloned().collect();
+        let missing: Vec<String> = ev.parents.iter().filter(|p| !self.delivered.contains_key(*p)).cloned().collect();
         if missing.is_empty() {
             self.deliver(ev, cx);
             return;
@@ -673,7 +692,7 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn want(&mut self, pid: String, src: usize, cx: &mut Ctx) {
-        if self.delivered.contains(&pid) || self.pending.contains_key(&pid) || self.requested.contains_key(&pid) {
+        if self.delivered.contains_key(&pid) || self.pending.contains_key(&pid) || self.requested.contains_key(&pid) {
             return;
         }
         self.requested.insert(pid.clone(), 0);
@@ -700,7 +719,7 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn on_frontier(&mut self, tips: Vec<String>, src: usize, cx: &mut Ctx) {
-        if tips.iter().any(|t| !self.delivered.contains(t)) {
+        if tips.iter().any(|t| !self.delivered.contains_key(t)) {
             cx.sim.at(cx.fetch_after, Action::Sync { node: self.i, src, tips });
             return; // walk only once every advertised tip is delivered here
         }
@@ -716,7 +735,7 @@ impl<S: StateMachine> Node<S> {
     }
 
     pub fn sync(&mut self, src: usize, tips: Vec<String>, cx: &mut Ctx) {
-        if tips.iter().all(|t| self.delivered.contains(t)) || cx.sim.t - self.last_sync < cx.rtx {
+        if tips.iter().all(|t| self.delivered.contains_key(t)) || cx.sim.t - self.last_sync < cx.rtx {
             return; // gap closed, or this node synced recently (one sync per node per window)
         }
         self.last_sync = cx.sim.t;
@@ -752,12 +771,19 @@ impl<S: StateMachine> Node<S> {
     fn deliver(&mut self, ev: CausalEvent, cx: &mut Ctx) {
         let mut work = vec![ev];
         while let Some(ev) = work.pop() {
+            // The canonical order and the fold rule rely on a child sorting above its parents
+            // (lean/RFSA/Protocol.lean); a peer's hash covers its height but not its correctness.
+            // Every node sees the same parent heights, so every node drops the same events.
+            if ev.parents.iter().any(|p| self.delivered.get(p).is_some_and(|&h| h >= ev.height)) {
+                cx.stats.inc("bad_height", 1);
+                continue;
+            }
             if ev.author >= self.n {
                 // a newcomer's: the votes admitting it are ancestors, delivered in this batch but
                 // not yet tallied
                 self.tally(cx);
             }
-            self.delivered.insert(ev.id.clone());
+            self.delivered.insert(ev.id.clone(), ev.height);
             self.tips.retain(|(id, _)| !ev.parents.contains(id));
             self.tips.push((ev.id.clone(), ev.height));
             self.max_h = self.max_h.max(ev.height);
@@ -778,7 +804,7 @@ impl<S: StateMachine> Node<S> {
             }
             (cx.hook)(self.i, &ev);
             for c in self.waiting.remove(&ev.id).unwrap_or_default() {
-                let ready = self.pending.get(&c).is_some_and(|ch| ch.parents.iter().all(|q| self.delivered.contains(q)));
+                let ready = self.pending.get(&c).is_some_and(|ch| ch.parents.iter().all(|q| self.delivered.contains_key(q)));
                 if ready {
                     work.push(self.pending.remove(&c).unwrap());
                 }
@@ -825,5 +851,40 @@ impl<S: StateMachine> Node<S> {
     /// The tentative state: the checkpoint plus every unstable operation, in canonical order.
     pub fn state(&self) -> S {
         self.ledger.state()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::bank::BankLedger;
+
+    struct Drop;
+    impl Net for Drop {
+        fn send(&mut self, _: &mut Sim<Action>, _: Msg, _: Option<usize>, _: &str, _: &str, _: usize) {}
+    }
+
+    #[test]
+    fn rejects_a_child_not_above_its_parent() {
+        let mut cx = Ctx {
+            sim: Sim::default(),
+            net: Box::new(Drop),
+            stats: Stats::default(),
+            hook: Box::new(|_, _| {}),
+            n: 2,
+            fetch_after: 1.0,
+            rtx: 1.0,
+            hb: 50.0,
+            t_evict: None,
+        };
+        let mut nd = Node::new(0, vec!["0".into(), "1".into()], BankLedger::default());
+        let op = json!({"op": "deposit", "acct": "a", "amt": 1});
+        let parent = nd.emit(op.clone(), &mut cx); // height 1
+        for (h, ok) in [(1, false), (2, true)] {
+            let ev = CausalEvent::new(1, h, h, vec![parent.clone()], op.clone());
+            nd.on_msg(Some(1), Msg::Event(ev.clone()), &mut cx);
+            assert_eq!(nd.delivered.contains_key(&ev.id), ok, "height {h}");
+        }
+        assert_eq!(cx.stats.counters["bad_height"], 1);
     }
 }

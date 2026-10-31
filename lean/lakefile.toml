@@ -1,0 +1,5 @@
+name = "rfsa"
+defaultTargets = ["RFSA"]
+
+[[lean_lib]]
+name = "RFSA"

@@ -28,6 +28,16 @@ jobs:
       # keeps its guarantees and settles once the network heals
       - run: python -m rfsa_sim.benchmarks.clock_chaos --gate
 
+  lean:
+    name: Lean proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # installs the toolchain pinned in lean/lean-toolchain and runs lake build
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+
   daemon:
     name: Daemon + client (${{ matrix.os }})
     strategy:
