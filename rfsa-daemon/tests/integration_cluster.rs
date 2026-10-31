@@ -80,6 +80,30 @@ fn checkpoint_survives_a_crash() {
     assert_eq!(mode(&state), 0o600);
 }
 
+/// What was final stays final across a crash: killed between checkpoints, right after its writes
+/// folded, a node restarts with the same checkpoint and the same final answers, alone (its peers
+/// down too, so nothing could fold again).
+#[test]
+fn final_answers_survive_a_crash_before_the_next_checkpoint() {
+    let (peers, dirs) = setup("final", 2);
+    let mut ds: Vec<Daemon> = (0..2).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
+    let ids: Vec<String> = (0..20).map(|k| ds[k % 2].write("deposit", "a", 1)).collect();
+    let t0 = Instant::now();
+    while ds[0].status(&ids[19])["stage"] != "final" {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never final");
+        sleep(Duration::from_millis(5));
+    }
+    let checkpoint = ds[0].state()["checkpoint"].clone();
+    for d in &mut ds {
+        d.child.kill().unwrap(); // no shutdown, no checkpoint (the default is every 30 s)
+        d.child.wait().unwrap();
+    }
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
+    assert_eq!(r.state()["checkpoint"], checkpoint);
+    assert_eq!(r.status(&ids[19]), json!({"stage": "final", "applied": true}));
+    r.shutdown();
+}
+
 /// A node that crashes long before its next checkpoint, after its peer has already folded (filed
 /// away) events the node never saved, must still catch up when it restarts.
 #[test]

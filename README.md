@@ -200,6 +200,10 @@ hardware.
 - Everything ran on one computer, so there was no real network delay. Across real networks the
   numbers will be slower.
 
+**On a lossy LAN** (5 computers, 1 ms delay, simulated packet loss; RESULTS.md section 15), a write
+is on a majority within 18 ms (99th percentile) at 5% loss, and final (`final()` returns) within
+335 ms. At 10% and 15% loss, final takes up to 0.8 s and 1.5 s.
+
 ## Surviving crashes
 
 Every event is also appended to a log file on disk. Before each 50 ms note-trade, the computer

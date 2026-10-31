@@ -247,8 +247,11 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     if !replay.is_empty() {
         eprintln!("rfsa-daemon: replaying {} logged events", replay.len());
     }
-    for ev in replay {
-        node.restore(ev, &mut cx);
+    for entry in replay {
+        match entry {
+            wal::Entry::Event(ev) => node.restore(ev, &mut cx),
+            wal::Entry::Folded { folded } => node.refold(&folded, &mut cx),
+        }
     }
     let log = Rc::new(RefCell::new(log));
     let hook_log = log.clone();
@@ -285,7 +288,17 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
                     continue;
                 }
             }
+            let compact = matches!(a, Action::Compact(_));
+            let before = compact.then(|| node.ledger.folded.clone());
             node.handle(a, &mut cx);
+            // what folded must be on disk before a client can be told it is final
+            if compact && node.ledger.folded != before.flatten() {
+                let mut log = log.borrow_mut();
+                log.folded(node.ledger.folded.as_ref().unwrap());
+                if let Err(e) = log.sync() {
+                    eprintln!("rfsa-daemon: event log: {e}");
+                }
+            }
         }
         let wake = start + Duration::from_secs_f64(cx.sim.peek().unwrap_or(now() + 1000.0) / 1000.0);
         tokio::select! {

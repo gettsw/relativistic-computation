@@ -18,13 +18,16 @@ reverted and followed by a calm period, each step logged with a timestamp. After
     (README, "Surviving crashes"); those are counted as lost_at_crash;
   - "d"'s checkpoint equals the deposits that took effect, and never went down on any node
     (sampled every second throughout);
-  - per node: RSS, open files, state.json size; and the latency of writes to final.
+  - per node: RSS, open files, state.json size; and the time from write to final, from each
+    daemon's own notice.
 Faults (remote): loss 1/5/10/15% (netem on each host's iface), one node partitioned and (5 nodes) a
 2-3 split (iptables), kill -9 then restart, SIGSTOP for 5-60 s, clock stepped +-30 s, the data disk
 filled, a node replaced for good (killed, its data wiped, retired, a fresh one joins at its
 address), and with --reboot a host rebooted. --local: partitions use the daemon's block command,
 loss uses netem on lo inside a private network namespace, and clock, disk and reboot are skipped.
-Hosts need passwordless sudo for tc, iptables, date and fallocate. Exits 1 on any failed check.
+Hosts need passwordless sudo for tc, iptables, date and fallocate. Keep "retire" well above the
+longest fault (90 s remote, 7.5 s local): a node cut off that long is retired, and by design never
+rejoins under its old id. Exits 1 on any failed check.
 """
 import argparse
 import asyncio
@@ -58,6 +61,8 @@ class Host:
         self.proc = self.tunnel = None
         self.args, self.killed = [], None  # how the daemon was last started; when it was last killed
         self.client, self.lport = None, None
+        self.lock = asyncio.Lock()  # one request in flight per connection
+        self.path = None
         self.log = open(os.path.join(tmp, f"host{k}.log"), "a")
 
     def sh(self, cmd, check=False):
@@ -95,7 +100,7 @@ class Host:
         if self.client:
             await self.client.close()
         self.client = None
-        path = self.sock
+        self.path = path = self.sock
         if self.ssh:  # forward a local port to the daemon's socket
             if not self.tunnel or self.tunnel.poll() is not None:
                 s = socket.socket()
@@ -104,7 +109,7 @@ class Host:
                 s.close()
                 self.tunnel = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-N", "-L",
                                                 f"127.0.0.1:{self.lport}:{self.sock}", self.ssh])
-            path = f"tcp:127.0.0.1:{self.lport}"
+            self.path = path = f"tcp:127.0.0.1:{self.lport}"
         for _ in range(200):
             try:
                 self.client = await Client.connect(path)
@@ -115,15 +120,16 @@ class Host:
 
     async def call(self, fn, *a):
         """A client call, or None if the daemon is down or paused (it reconnects next time)."""
-        try:
-            if not self.client:
-                await asyncio.wait_for(self.connect(), 5)
-            return await asyncio.wait_for(getattr(self.client, fn)(*a), 2)
-        except (OSError, ConnectionError, asyncio.TimeoutError, RuntimeError):
-            if self.client:
-                await self.client.close()
-            self.client = None
-            return None
+        async with self.lock:
+            try:
+                if not self.client:
+                    await asyncio.wait_for(self.connect(), 5)
+                return await asyncio.wait_for(getattr(self.client, fn)(*a), 2)
+            except (OSError, ConnectionError, asyncio.TimeoutError, RuntimeError):
+                if self.client:
+                    await self.client.close()
+                self.client = None
+                return None
 
     def resources(self):
         """RSS (MB), open files, state.json size (KB) of the daemon, or None if it isn't running."""
@@ -143,7 +149,8 @@ class Soak:
         self.applied_d = 0     # deposits on d that took effect, as final
         self.low = {}          # host -> highest d checkpoint seen (it must never go down)
         self.failures, self.final_lat = [], []
-        self.down = set()      # hosts whose daemon is stopped, paused or cut off for a fault
+        self.down = set()      # hosts whose daemon is stopped or paused for a fault
+        self.quiet = False     # no new writes while a settle check runs
 
     def log(self, **row):
         row["t"] = round(time.time(), 3)
@@ -170,7 +177,7 @@ class Soak:
         while not stop.is_set():
             await asyncio.sleep(self.rng.expovariate(self.a.rate))
             live = [h for h in self.hosts if h not in self.down]
-            if not live:
+            if not live or self.quiet:
                 continue
             h = self.rng.choice(live)
             d = self.rng.random() < 0.5
@@ -196,6 +203,20 @@ class Soak:
                     self.low[h.k] = max(self.low.get(h.k, 0), d)
             await self.resolve(limit=500)
 
+    async def feed(self, h, stop):
+        """Time to final, from the daemon's own notice for each write it took (resubscribes after
+        a restart)."""
+        while not stop.is_set():
+            try:
+                c = await Client.connect(h.path)
+                async for u in await c.updates():
+                    w = self.writes.get(u.get("final"))
+                    if w and w[0] is h and len(w) == 4:
+                        w.append(time.time() - w[1])
+            except (OSError, ConnectionError, TypeError):
+                pass
+            await asyncio.sleep(1)
+
     async def resolve(self, limit=None):
         """Ask each open write's origin what became of it."""
         open_ = [(e, w) for e, w in self.writes.items() if w[3] == "tentative"][:limit]
@@ -213,23 +234,34 @@ class Soak:
                 continue
             w[3] = s["stage"]
             if s["stage"] == "final":
-                self.final_lat.append(time.time() - w[1])
+                if len(w) == 5:  # its origin's notice gave the time; else it was polled
+                    self.final_lat.append(w[4])
                 if s["applied"] and w[2]:
                     self.applied_d += w[2]
 
     async def settle(self, label):
         """After a fault: every node agrees, every write is final or voided, d adds up."""
         t0, calm = time.time(), LOCAL_CALM_S if self.a.local else CALM_S
+        self.quiet = True  # a consistent cut: no write lands between resolving and comparing
+        try:
+            await self._settle(label, t0, calm)
+        finally:
+            self.quiet = False
+
+    async def _settle(self, label, t0, calm):
+        await asyncio.sleep(0.5)  # writes already sent get their replies
         while True:
             await self.resolve()
             states = [await h.call("state") for h in self.hosts]
-            cps = [json.dumps(s["checkpoint"], sort_keys=True) for s in states if s]
+            cps = [json.dumps(s["checkpoint"], sort_keys=True) for s in states if s and "checkpoint" in s]
             pending = sum(w[3] == "tentative" for w in self.writes.values())
             if len(cps) == len(self.hosts) and len(set(cps)) == 1 and not pending:
                 break
             if time.time() - t0 > calm:
+                views = [{k: s.get(k) for k in ("id", "epoch", "out", "peers", "delivered", "checkpoint")} if s else None
+                         for s in states]
                 self.fail(f"after {label}: not settled in {calm:.0f} s ({len(set(cps))} checkpoints, "
-                          f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final)")
+                          f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final): {json.dumps(views)}")
                 return
         d = json.loads(cps[0]).get("d", 0)
         if d != self.applied_d:
@@ -322,6 +354,7 @@ class Soak:
 
         async def rejoin():
             h = hs[k]
+            self.low.pop(h.k, None)  # a new node: its checkpoint starts from the snapshot it gets
             seed = next(o for o in hs if o is not h)
             h.start(["--listen", h.addr, "--join", seed.addr])
             await h.connect()
@@ -344,6 +377,7 @@ class Soak:
         await self.boot()
         stop = asyncio.Event()
         bg = [asyncio.create_task(self.load(stop)), asyncio.create_task(self.watch(stop))]
+        bg += [asyncio.create_task(self.feed(h, stop)) for h in self.hosts]
         end = time.time() + self.a.hours * 3600 + self.a.minutes * 60
         hold = 5.0 if self.a.local else 60.0
         try:
@@ -353,6 +387,8 @@ class Soak:
                 for name, apply, revert in self.faults():
                     if time.time() >= end:
                         break
+                    if self.a.faults and not any(name.startswith(f) for f in self.a.faults):
+                        continue
                     self.log(event="fault", name=name)
                     await apply()
                     await asyncio.sleep(self.rng.uniform(hold / 2, hold * 1.5))
@@ -382,7 +418,7 @@ def local_hosts(n, tmp, daemon):
     key = os.path.join(tmp, "cluster.key")
     with open(key, "w") as f:
         f.write(secrets.token_hex(32))
-    cfg = dict(key=key, evict=1000, retire=3000, accounts="d=0,a=1000,b=1000")
+    cfg = dict(key=key, evict=1000, retire=30000, accounts="d=0,a=1000,b=1000")
     return cfg, [dict(addr=f"127.0.0.1:{p}", data=os.path.join(tmp, f"n{k}"), daemon=daemon) for k, p in enumerate(ports)]
 
 
@@ -396,6 +432,7 @@ def main():
     ap.add_argument("--rate", type=float, default=100.0, help="writes per second")
     ap.add_argument("--reboot", action="store_true", help="include rebooting a host")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--faults", nargs="+", help="only faults whose names start with these, e.g. partition kill")
     ap.add_argument("--out", default="soak.jsonl")
     a = ap.parse_args()
     if bool(a.config) == bool(a.local):

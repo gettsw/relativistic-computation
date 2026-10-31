@@ -1,4 +1,7 @@
-//! Write-ahead event log, <data>/events.log: one JSON event per line, appended on every delivery.
+//! Write-ahead event log, <data>/events.log: one JSON event per line, appended on every delivery,
+//! and a {"folded": [height, author, id]} line after each compaction that folds anything, synced
+//! before a client can see the outcome as final. Replaying the markers re-folds what had folded, so
+//! a restart never takes a checkpoint (or a "final" answer) back.
 //!
 //! The rule that makes crash recovery work: the log reaches disk before every frontier advert.
 //! Peers fold (file away) an event only once every node has advertised holding it, so any event a
@@ -10,6 +13,16 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use rfsa_daemon::core::event::CausalEvent;
+use rfsa_daemon::core::ledger::Key;
+use serde::{Deserialize, Serialize};
+
+/// One line of the log.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Folded { folded: Key },
+    Event(CausalEvent),
+}
 
 pub struct EventLog {
     file: BufWriter<File>,
@@ -20,9 +33,9 @@ pub struct EventLog {
 }
 
 impl EventLog {
-    /// Opens (or creates) the log and returns the events in it, oldest first. A half-written last
-    /// line from a crash is cut off, so new appends start on a clean line.
-    pub fn open(path: &Path) -> io::Result<(Self, Vec<CausalEvent>)> {
+    /// Opens (or creates) the log and returns what is in it, oldest first. A half-written last line
+    /// from a crash is cut off, so new appends start on a clean line.
+    pub fn open(path: &Path) -> io::Result<(Self, Vec<Entry>)> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -54,10 +67,19 @@ impl EventLog {
     }
 
     pub fn append(&mut self, ev: &CausalEvent) {
+        self.write(ev);
+    }
+
+    /// Everything up to `key` in canonical order has folded.
+    pub fn folded(&mut self, key: &Key) {
+        self.write(&serde_json::json!({"folded": key}));
+    }
+
+    fn write<T: Serialize>(&mut self, line: &T) {
         if self.broken.is_some() {
             return;
         }
-        let r = serde_json::to_writer(&mut self.file, ev).map_err(io::Error::other).and_then(|_| self.file.write_all(b"\n"));
+        let r = serde_json::to_writer(&mut self.file, line).map_err(io::Error::other).and_then(|_| self.file.write_all(b"\n"));
         match r {
             Ok(()) => self.dirty = true,
             Err(e) => self.broken = Some(e.to_string()),
@@ -108,20 +130,25 @@ mod tests {
         bytes.extend(br#"{"id":"half-written"#); // a crash mid-append
         std::fs::write(&path, &bytes).unwrap();
 
+        let seqs = |got: Vec<Entry>| -> Vec<u64> {
+            got.into_iter().map(|e| if let Entry::Event(e) = e { e.seq } else { 0 }).collect()
+        };
         let (mut log, got) = EventLog::open(&path).unwrap();
-        assert_eq!(got.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(seqs(got), [1, 2]);
         log.append(&ev(3));
+        log.folded(&(2, 0, ev(2).id));
         log.sync().unwrap();
         drop(log);
         let (mut log, got) = EventLog::open(&path).unwrap();
-        assert_eq!(got.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(matches!(&got[3], Entry::Folded { folded } if folded.0 == 2));
+        assert_eq!(seqs(got), [1, 2, 3, 0]);
 
         log.truncate().unwrap();
         log.append(&ev(4));
         log.sync().unwrap();
         drop(log);
         let (_, got) = EventLog::open(&path).unwrap();
-        assert_eq!(got.iter().map(|e| e.seq).collect::<Vec<_>>(), [4]);
+        assert_eq!(seqs(got), [4]);
         std::fs::remove_file(&path).unwrap();
     }
 }

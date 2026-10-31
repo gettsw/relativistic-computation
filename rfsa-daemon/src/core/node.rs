@@ -369,6 +369,28 @@ impl<S: StateMachine> Node<S> {
         }
     }
 
+    /// Replay a fold marker from the event log after a restart: fold, in canonical order, the
+    /// unstable entries up to `upto`. They were stable when first folded, and stability holds once
+    /// reached; gone ones are skipped, as compaction skips them.
+    pub fn refold(&mut self, upto: &Key, cx: &mut Ctx) {
+        for (h, author, eid) in self.ledger.sorted_live() {
+            if (h, author, &eid) > (upto.0, upto.1, &upto.2) {
+                break;
+            }
+            let seq = self.store[&eid].1.seq;
+            if self.gone(author, seq) {
+                continue;
+            }
+            self.ledger.fold(&eid);
+            self.fseq.insert(author, seq);
+            for k in &mut self.known {
+                k.remove(&eid);
+            }
+            self.store.remove(&eid);
+        }
+        cx.stats.inc("refolds", 1);
+    }
+
     // --- sending
     pub fn emit(&mut self, payload: Value, cx: &mut Ctx) -> String {
         self.seq += 1;
