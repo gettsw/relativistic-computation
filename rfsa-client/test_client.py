@@ -1,6 +1,7 @@
 """End-to-end check against a real daemon:  python rfsa-client/test_client.py path/to/rfsa-daemon"""
 import asyncio
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -15,7 +16,11 @@ async def main(exe):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     path = rf"\\.\pipe\rfsa-test-{port}" if os.name == "nt" else os.path.join(data, "rfsa.sock")
-    args = ["--id", "0", "--peers", f"127.0.0.1:{port}", "--data", data, "--accounts", "a=100", "--socket", path]
+    key = os.path.join(data, "cluster.key")
+    with open(key, "w") as f:
+        f.write(secrets.token_hex(32))
+    args = ["--id", "0", "--peers", f"127.0.0.1:{port}", "--data", data, "--key-file", key,
+            "--accounts", "a=100", "--socket", path]
     proc = subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL)  # no stdin: socket ingress only
     try:
         for _ in range(100):

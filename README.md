@@ -217,8 +217,13 @@ other computer had received it yet.
   changes, but nothing removes the entry. If two members disagree about a change in the same
   round (one votes to add a computer while another votes to remove a silent one), that round
   stalls and no further membership change happens. Writes and final answers keep working.
-- **No security between computers.** They recognise each other by network address, and nothing is
-  encrypted. Use it only on a network you trust.
+- **Computers prove membership with a shared key, but traffic is not encrypted.** Every message
+  between computers carries an HMAC-SHA256 tag made with the cluster key (`--key-file`), and
+  anything without a valid tag is dropped, so only computers holding the key can join or talk to
+  the cluster. But anyone on the network can read the traffic, and could replay a message they
+  captured (harmless for events, which are deduplicated, but a replayed old message is accepted).
+  Anyone holding the key is a full member: keep it secret, and change it on every computer at once
+  (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard.
 - **History is never fully forgotten.** Each computer remembers every event id it has seen, so
   that it can spot duplicates, and that list only grows.
 - **Applications are compiled in.** The daemon runs the bank ledger or the key-value register
@@ -237,21 +242,28 @@ cd rfsa-daemon && cargo build --release
 
 The program ends up at `rfsa-daemon/target/release/rfsa-daemon` (with `.exe` on Windows).
 
-**2. Start three computers on your own machine**, one per terminal. Each gets the same `--peers`
+**2. Make a cluster key.** Every computer in a cluster needs the same secret, at least 16 bytes;
+messages from anyone without it are ignored. Any random text works, for example:
+
+```bash
+python -c "import secrets; print(secrets.token_hex(32))" > cluster.key
+```
+
+**3. Start three computers on your own machine**, one per terminal. Each gets the same `--peers`
 list and its own position in that list as `--id`, starting at 0. All of them must start with the
-same `--accounts`. `--data` is the folder each one saves to.
+same `--accounts` and `--key-file`. `--data` is the folder each one saves to.
 
 ```bash
-rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node0 --accounts alice=100,bob=100
+rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node0 --key-file cluster.key --accounts alice=100,bob=100
 ```
 ```bash
-rfsa-daemon --id 1 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node1 --accounts alice=100,bob=100
+rfsa-daemon --id 1 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node1 --key-file cluster.key --accounts alice=100,bob=100
 ```
 ```bash
-rfsa-daemon --id 2 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node2 --accounts alice=100,bob=100
+rfsa-daemon --id 2 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data node2 --key-file cluster.key --accounts alice=100,bob=100
 ```
 
-**3. Write on one, read from another.**
+**4. Write on one, read from another.**
 
 ```bash
 pip install ./rfsa-client
@@ -274,11 +286,11 @@ async def main():
 asyncio.run(main())
 ```
 
-**4. Add a fourth computer while the others run.** Give it its own address with `--listen` and
-any running computer's address with `--join`, plus the same `--accounts`:
+**5. Add a fourth computer while the others run.** Give it its own address with `--listen` and
+any running computer's address with `--join`, plus the same `--accounts` and `--key-file`:
 
 ```bash
-rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --accounts alice=100,bob=100
+rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --key-file cluster.key --accounts alice=100,bob=100
 ```
 
 The others vote it in as computer 3 and send it a copy of their state; it refuses writes until
