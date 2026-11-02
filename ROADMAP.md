@@ -147,12 +147,21 @@ member who voted otherwise, and fewer than a quorum of members are left to vote 
   again in id order, 3 adverts apart. Contract scenarios `two-rejoin` and `rejoin-own-vote` cover
   both paths in the Rust port.
 
+**Found by the 5-node soak, fixed: two nodes cut off together.** Their last messages arrive a
+little apart, so for a moment only one is past `--evict`. Members voted that one out alone, a
+change that needs the other's vote, which never came. Membership, and with it finality, stopped
+until the cut healed: on 19–25 of 40 seeds in the simulator. A member now waits while another
+member is quiet (silent for a quarter of `--evict`), and votes out both once both are silent; it
+seconds an eviction only if no quiet member is left to vote. Contract scenario `split-two` and
+`test_two_nodes_cut_off_together_are_both_voted_out` cover it. It also clears 3 of the 5 seeds
+below that used to hang.
+
 **Still open: a member dies mid-vote.** It dies after every other member has voted for a change
 that needs its vote, so the epoch can't be shown dead. The dead member may even have decided that
 change before dying, so the survivors can't safely move on by any rule that only looks at the
 votes cast. Membership then stops changing; writes and finality keep working, unless the dead
-node's own events are what's waiting. `test_membership_races.py` xfails exactly this case (5 of 20
-seeds, with a death in the middle of heavy churn).
+node's own events are what's waiting. `test_membership_races.py` xfails exactly this case (2 of 20
+seeds, with a death in the middle of heavy churn; 5 before the fix above).
 
 The fix is a quorum-based membership protocol, Paxos-style: the proposer fixes the change,
 including each evicted node's cut, and a quorum decides it. That replaces the all-members rule.
@@ -297,6 +306,29 @@ daemon listened. A harness task that dies is now a failed check, and the job scr
 `python3.11`. The second smoke run (Python 3.11.10, nodes c032, c035, c037) passed: two fault
 cycles, 19 checks, 0 failures, writes at every check (31–47 around the quick `kill -9`, whose hold
 is 0.6–1.5 s; about 22,600 around each replacement).
+
+**First 72-hour attempt on JARVIS: both runs invalid.** SLURM put the 3-node and 5-node jobs on
+shared nodes (c012–c014), and the harness found its daemons by their binary's path, which both
+jobs shared. Each job's `kill -9` killed the other's daemon on c012. The 5-node run then found:
+- **the two-node eviction hang** in item 2, now fixed. Its 2-3 split left the 3 members unable to
+  vote the 2 out, so nothing became final for the whole split;
+- **a heal that stopped at the first node that didn't answer** (the one the other job had
+  killed), so the split never healed and every later check failed;
+- **checks that took hours:** one 2 s timeout per open write on a node that wasn't answering;
+- **a crash after 23 hours:** a timed-out connect cancelled a connection's close, and closing it
+  again raised `CancelledError`, which no handler caught. Its cleanup then killed the 3-node
+  job's daemons too.
+
+A local 5-node run then found one more harness bug: the per-second watcher and a settle check
+could both count the same write as final, so `d` looked 66 short of the deposits counted. The old
+daemon under the fixed harness checks out, so no deposit was lost.
+
+Now each run's daemons are matched by their data folder as well, a heal or fault reaches every
+node even if one fails, a check skips a node that doesn't answer, connections are dropped without
+waiting, one resolving pass runs at a time, and any harness task that ends early is a failed
+check. When `d` doesn't add up, the check asks every node about the deposits it counted and
+reports any that aren't final everywhere. A local 5-node soak with the split passes: 6 cycles, 57
+checks (RESULTS.md section 15).
 
 **Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines, with
 `--retire` well above the longest fault (the harness holds faults up to 90 s). Over WireGuard with

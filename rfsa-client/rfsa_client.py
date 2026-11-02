@@ -106,6 +106,11 @@ class Client:
         await self._w.drain()
         await self._r.read()
 
+    def abort(self):
+        """Drop the connection now. close() waits until the daemon has read everything sent, which
+        can be never if it is paused."""
+        self._w.transport.abort()
+
     async def close(self):
         self._w.close()
         try:

@@ -125,6 +125,13 @@ SCENARIOS = {
         drops=[], cut=[100, 1500, [3, 4]], hb=50, rtx=200, fetch_after=10, until=3000, t_evict=300,
         writes=[[20, 0, _w("deposit", 10)], [1000, 1, _w("withdraw_if", 50)], [2200, 3, _w("withdraw_if", 40)],
                 [2210, 4, _w("withdraw_if", 30)]]),
+    # nodes 3 and 4 are cut off together for good; 4's last messages arrive later, so for a moment only 3 is
+    # past t_evict. Members wait for 4 to go silent too and vote both out: a vote for 3 alone would need
+    # 4's vote, which never comes
+    "split-two": dict(
+        n=5, accounts={"acct": 100}, delay=[[0 if i == j else 20 if 4 in (i, j) else 5 for j in range(5)] for i in range(5)],
+        drops=[], cut=[100, 3000, [3, 4]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
+        writes=[[20, 0, _w("deposit", 10)], [90, 4, _w("withdraw_if", 30)], [1000, 1, _w("withdraw_if", 50)]]),
     "join": dict(  # node 3 asks node 0 to join while 1 and 2 write; admitted by vote, starts from a snapshot
         n=3, spares=1, accounts={"acct": 100}, delay=_delay(4, 5, 7), drops=[], cut=None,
         hb=50, rtx=200, fetch_after=10, until=1200,

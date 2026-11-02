@@ -62,7 +62,9 @@
             nodes asking back in ask again in id order, DEFER adverts apart.
             Seconding comes first: a member seconds an open admission or return unless a member it
             needs has been quiet for QUIET * t_evict (its vote may never come), and an eviction of
-            nodes it also finds silent. Failing that, it votes out the members silent for t_evict,
+            nodes it also finds silent that leaves no quiet member. Failing that, once no member is
+            quiet without being silent for t_evict, it votes out the silent ones together (two nodes
+            lost at once: voting out one alone would need the other's vote, which never comes);
             or, if an open vote would evict a member it still hears, votes for no change: else that
             vote stays open, and holds back the folding of that member's events, for good.
             The sponsor admits no one while a member is quiet or another vote is open: evictions
@@ -230,8 +232,12 @@ class Node:
 
     def check_members(self):
         """Second an open change if this node agrees; otherwise vote out peers silent for longer
-        than t_evict, if enough members remain to decide it; otherwise, if an open vote would
-        evict a member this node still hears, vote for no change, so the epoch can end."""
+        than t_evict, if enough members remain to decide it and no other member has gone quiet;
+        otherwise, if an open vote would evict a member this node still hears, vote for no change,
+        so the epoch can end.
+
+        A quiet member is likely cut off too (two nodes lost at once): voting before it is silent
+        long enough to go with the rest leaves a change that needs its vote, which never comes."""
         if self.cl.t_evict is None or self.my_vote is not None or self.i in self.out:
             return
         self.tally()
@@ -239,7 +245,8 @@ class Node:
             return
         out = self.out | self.silent()
         mem = self.members()
-        if out != self.out and not self.defer and len([j for j in mem if j not in out]) >= quorum(len(mem)):
+        if (out != self.out and not self.defer and self.silent(QUIET) <= out
+                and len([j for j in mem if j not in out]) >= quorum(len(mem))):
             self.vote(out)
             return
         t, retire = self.cl.sim.t, self.retirable()
@@ -281,13 +288,15 @@ class Node:
                 self.die(keys, mem)
                 continue
             # second: a peer asking back in or the sponsor's admission, unless a member they need has
-            # gone quiet (its vote may never come); an eviction this node agrees with; a retirement
+            # gone quiet (its vote may never come); an eviction this node agrees with that leaves no
+            # quiet member to vote; a retirement
             evict, quiet, none = self.out | self.silent(), self.silent(QUIET), frozenset()
             back = next((v for v in sorted(keys) if (v in self.out and keys[v] == (frozenset(self.out - {v}), (), none)
                                                      or v in mem and keys[v][1] and keys[v][0] == self.out
                                                      and not keys[v][2])
                          and not quiet
                          or v in mem and keys[v][1:] == ((), none) and self.out < keys[v][0] <= evict
+                         and quiet <= keys[v][0]
                          or v in mem and keys[v][:2] == (self.out, ()) and keys[v][2] and keys[v][2] <= self.retirable()),
                         None)
             if back is not None and self.my_vote is None and self.i not in self.out:

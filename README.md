@@ -244,7 +244,8 @@ fails, it stops (exit status 1) before anyone hears that answer. Restart it once
   free again: the same machine, or another at that address, comes back with `--join` as a new
   computer. A computer that loses its `--data` folder must come back that way too. If members vote for different changes in the same
   round (one to add a computer while another removes a silent one), the round is abandoned once
-  no change can win it, and they vote again, removals first. One case still hangs: a computer
+  no change can win it, and they vote again, removals first. Computers lost together are voted
+  out together: members wait until all of them are silent. One case still hangs: a computer
   dies after every other member has voted for a change that also needs its vote (it may have
   decided that change before dying). Membership changes then stop; writes keep working.
 - **Computers prove membership with a shared key, but traffic is not encrypted.** Every message

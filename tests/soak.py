@@ -67,8 +67,9 @@ class Host:
         self.ssh, self.addr = spec.get("ssh"), spec["addr"]
         self.data, self.daemon = spec["data"], spec["daemon"]
         self.sock = spec.get("socket") or os.path.join(self.data, "rfsa.sock")
-        # the daemon's own command line, not the driver's or a shell's that merely mentions it
-        self.pat = shlex.quote("^" + self.daemon + " ")
+        # the daemon's own command line, not the driver's or a shell's that merely mentions it, nor
+        # another run's daemon sharing this machine (two SLURM jobs can share a node)
+        self.pat = shlex.quote(f"^{self.daemon} --data {self.data} ")
         self.proc = self.tunnel = None
         self.args, self.killed = [], None  # how the daemon was last started; when it was last killed
         self.client, self.lport = None, None
@@ -108,8 +109,10 @@ class Host:
             self.killed = time.time()
 
     async def connect(self):
+        # abort, never an awaited close: that can wait for good on a paused daemon, and cancelling
+        # it (a timeout) cancels the connection's close future, so the next close raises CancelledError
         if self.client:
-            await self.client.close()
+            self.client.abort()
         self.client = None
         self.path = path = self.sock
         if self.ssh:  # forward a local port to the daemon's socket
@@ -128,7 +131,7 @@ class Host:
                 return
             except (OSError, asyncio.TimeoutError):
                 if self.client:
-                    await self.client.close()
+                    self.client.abort()
                     self.client = None
                 await asyncio.sleep(0.05)
         raise ConnectionError(f"{self.addr}: no daemon socket")
@@ -144,7 +147,7 @@ class Host:
                 return await asyncio.wait_for(getattr(self.client, fn)(*a), 2)
             except (OSError, asyncio.TimeoutError):  # down or paused; anything else is a harness bug
                 if self.client:
-                    await self.client.close()
+                    self.client.abort()
                 self.client = None
                 return None
 
@@ -250,27 +253,35 @@ class Soak:
             await asyncio.sleep(1)
 
     async def resolve(self, limit=None):
-        """Ask each open write's origin what became of it."""
-        open_ = [(e, w) for e, w in self.writes.items() if w[3] == "tentative" and w[0] not in self.down][:limit]
-        for eid, w in open_:
-            s = await w[0].call("status", eid)
-            if s and s["stage"] == "unknown":  # its origin lost it, or was replaced: ask the others
-                others = [await h.call("status", eid) for h in self.hosts if h is not w[0] and h not in self.down]
-                s = next((o for o in others if o and o["stage"] not in ("tentative", "unknown")), s)
-                k = w[0].killed
-                if s["stage"] == "unknown" and k and 0 <= k - w[1] <= LOSS_WINDOW_S:
-                    w[3] = "lost_at_crash"
-                    self.lost_at_crash += 1
+        """Ask each open write's origin what became of it. One pass at a time: the watcher's and a
+        check's used to overlap, and a write both found final counted twice."""
+        async with self.resolving:
+            open_ = [(e, w) for e, w in self.writes.items() if w[3] == "tentative" and w[0] not in self.down][:limit]
+            mute = set()  # not answering this pass: a timeout per write would stall a check for hours
+            for eid, w in open_:
+                if w[0] in mute:
                     continue
-            if not s or s["stage"] in ("tentative", "unknown"):
-                continue
-            w[3] = s["stage"]
-            if s["stage"] == "final":
-                self.finals[w[0].k].append(eid)
-                if len(w) == 5:  # its origin's notice gave the time; else it was polled
-                    self.final_lat.append(w[4])
-                if s["applied"] and w[2]:
-                    self.applied_d += w[2]
+                s = await w[0].call("status", eid)
+                if s is None:
+                    mute.add(w[0])
+                    continue
+                if s["stage"] == "unknown":  # its origin lost it, or was replaced: ask the others
+                    others = [await h.call("status", eid) for h in self.hosts if h is not w[0] and h not in self.down | mute]
+                    s = next((o for o in others if o and o["stage"] not in ("tentative", "unknown")), s)
+                    k = w[0].killed
+                    if s["stage"] == "unknown" and k and 0 <= k - w[1] <= LOSS_WINDOW_S:
+                        w[3] = "lost_at_crash"
+                        self.lost_at_crash += 1
+                        continue
+                if s["stage"] in ("tentative", "unknown"):
+                    continue
+                w[3] = s["stage"]
+                if s["stage"] == "final":
+                    self.finals[w[0].k].append(eid)
+                    if len(w) == 5:  # its origin's notice gave the time; else it was polled
+                        self.final_lat.append(w[4])
+                    if s["applied"] and w[2]:
+                        self.applied_d += w[2]
 
     async def settle(self, label):
         """After a fault: every node agrees, every write is final or voided, d adds up."""
@@ -297,8 +308,15 @@ class Soak:
                           f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final): {json.dumps(views)}")
                 return
         d = json.loads(cps[0]).get("d", 0)
-        if d != self.applied_d:
-            self.fail(f"after {label}: d is {d}, but the deposits that took effect add to {self.applied_d}")
+        if d != self.applied_d:  # which counted deposits does some node now see otherwise?
+            odd = []
+            for e, w in self.writes.items():
+                if w[3] == "final" and w[2] and len(odd) < 10:
+                    views = [await h.call("status", e) for h in self.hosts]
+                    if any(not v or (v["stage"], v["applied"]) != ("final", True) for v in views):
+                        odd.append([e, w[0].addr, w[2], views])
+            self.fail(f"after {label}: d is {d}, but the deposits that took effect add to {self.applied_d}; "
+                      f"counted, but not final and applied on every node: {json.dumps(odd)}")
         lat = sorted(self.final_lat)
         q = lambda p: round(lat[min(len(lat) - 1, int(p * len(lat)))] * 1e3) if lat else None  # noqa: E731
         res = {h.addr: h.resources() for h in self.hosts}
@@ -319,17 +337,25 @@ class Soak:
             if await h.call(fn, *a) is None:
                 raise RuntimeError(f"{h.addr}: {fn} got no answer")
 
+        async def every(xs, f):  # past one that fails too: a heal must still reach the rest
+            errs = []
+            for x in xs:
+                try:
+                    await f(x)
+                except Exception as e:  # noqa: BLE001
+                    errs.append(str(e))
+            if errs:
+                raise RuntimeError("; ".join(errs))
+
         def netem(spec, loss):
             async def f():
                 if loc:
                     subprocess.run(["tc", "qdisc", "replace", "dev", "lo", "root", "netem", "limit", "1000000",
                                     *spec.split()], check=True)
                 elif root:
-                    for h in hs:
-                        h.sh(f"sudo tc qdisc replace dev {h.spec.get('iface', 'wg0')} root netem {spec}", check=True)
+                    await every(hs, lambda h: self._sh(h, f"sudo tc qdisc replace dev {h.spec.get('iface', 'wg0')} root netem {spec}"))
                 else:
-                    for h in hs:
-                        await ask(h, "loss", loss)
+                    await every(hs, lambda h: ask(h, "loss", loss))
             return f
 
         def cut(group):
@@ -339,10 +365,8 @@ class Soak:
                 others = [o for o in hs if o not in group]
                 if not root:  # by node id, which changes when a node is replaced
                     gid, oid = [await h.node_id() for h in group], [await o.node_id() for o in others]
-                    for h in group:
-                        await ask(h, "block", oid)
-                    for o in others:
-                        await ask(o, "block", gid)
+                    await every(group, lambda h: ask(h, "block", oid))
+                    await every(others, lambda o: ask(o, "block", gid))
                     return
                 for h in group:
                     for o in others:
@@ -353,12 +377,10 @@ class Soak:
 
             async def off():
                 if not root:
-                    for h in hs:
-                        await ask(h, "block", [])
-                    return
-                while rules:
-                    h, rule = rules.pop()
-                    h.sh(f"sudo iptables -D {rule}", check=True)
+                    return await every(hs, lambda h: ask(h, "block", []))
+                added = rules[::-1]
+                rules.clear()
+                await every(added, lambda r: self._sh(r[0], f"sudo iptables -D {r[1]}"))
             return on, off
 
         async def noop():
@@ -447,13 +469,14 @@ class Soak:
         h.sh(cmd, check=True)
 
     async def run(self):
+        self.resolving = asyncio.Lock()  # made in the loop: Python 3.9 binds a lock to it
         await self.boot()
         stop = asyncio.Event()
         bg = [asyncio.create_task(self.load(stop)), asyncio.create_task(self.watch(stop))]
         bg += [asyncio.create_task(self.feed(h, stop)) for h in self.hosts]
-        for t in bg:  # a load or check task that dies would leave the rest passing on nothing
-            t.add_done_callback(lambda t: t.cancelled() or t.exception() is None
-                                or self.fail(f"harness task stopped: {t.exception()!r}"))
+        for t in bg:  # a load or check task that ends early would leave the rest passing on nothing
+            t.add_done_callback(lambda t: stop.is_set() or self.fail(
+                f"harness task stopped: {'cancelled' if t.cancelled() else repr(t.exception())}"))
         end = time.time() + self.a.hours * 3600 + self.a.minutes * 60
         hold = 5.0 if self.a.local else 60.0
         try:

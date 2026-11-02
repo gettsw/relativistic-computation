@@ -20,7 +20,7 @@
 
 - **Reviewed:** an independent review of #7 and #11 found 3 protocol bugs, 2 daemon bugs and 4 harness false passes. All are fixed on these branches, each with a test (ROADMAP items 2 and 4 list them). Each fix to #7 was merged forward into #8 to #11.
 - **Not done:**
-  - the 72-hour soak runs on 3 and then 5 real machines. These are item 4's exit gate; the harness and a clean local dry run are done. JARVIS (Stevens SLURM cluster) CPU nodes fit: `tests/soak_slurm.sh`, no root there, so no clock, disk or reboot faults.
+  - the 72-hour soak runs on 3 and then 5 real machines. These are item 4's exit gate; the harness and a clean local dry run are done. JARVIS (Stevens SLURM cluster) CPU nodes fit: `tests/soak_slurm.sh`, no root there, so no clock, disk or reboot faults. The first attempt there was invalid (the two jobs shared nodes and killed each other's daemons) but found the two-node eviction hang, now fixed (ROADMAP items 2 and 4).
   - item 6 (gossip), deferred by decision.
   - item 2 still has one known hang: a member that dies mid-vote (ROADMAP item 2).
 - Every check below passed on the last run of each branch.
@@ -98,6 +98,7 @@ Environment notes for this Windows machine:
   - An evicted node refuses writes until it is back in (in the reference too), so its next write descends from every staying member's vote.
 - **A node's vote in an epoch is its vote event**, taken on delivery, also when replayed after a restart: it never votes twice, and keeps holding back what the returning node hasn't seen.
 - **Askers take turns.** After a dead epoch, nodes asking back in ask again in id order, 3 adverts apart.
+- **Evict together.** A member doesn't vote, or second a vote, to evict while another member it would still need is quiet (silent a quarter of `--evict`). Two nodes lost at once are voted out together; voting one out alone needed the other's vote, which never came.
 - **Retiring.** A retired node's void gap closes for good, and its `peers` entry becomes `""`. Its address can come back only by `--join`, as a new id.
 - **Final answers survive a crash.** After each compaction that folds anything, the event log gets `{"folded": key}` and is synced before a client can see the outcome. On replay the markers re-fold.
 - **Stop rather than take an answer back.** With its log unwritable a node neither advertises nor folds. If a fold marker or the save after a snapshot fails, it exits with status 1 before anything goes out (the runtime is single-threaded, so nothing reaches a client until the loop yields).
