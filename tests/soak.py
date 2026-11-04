@@ -269,7 +269,8 @@ class Soak:
                     others = [await h.call("status", eid) for h in self.hosts if h is not w[0] and h not in self.down | mute]
                     s = next((o for o in others if o and o["stage"] not in ("tentative", "unknown")), s)
                     k = w[0].killed
-                    if s["stage"] == "unknown" and k and 0 <= k - w[1] <= LOSS_WINDOW_S:
+                    held = any(o and o["stage"] == "tentative" for o in others)  # not lost: still settling
+                    if s["stage"] == "unknown" and not held and k and 0 <= k - w[1] <= LOSS_WINDOW_S:
                         w[3] = "lost_at_crash"
                         self.lost_at_crash += 1
                         continue
@@ -308,15 +309,16 @@ class Soak:
                           f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final): {json.dumps(views)}")
                 return
         d = json.loads(cps[0]).get("d", 0)
-        if d != self.applied_d:  # which counted deposits does some node now see otherwise?
+        if d != self.applied_d:  # which deposits does some node now see otherwise than counted?
             odd = []
             for e, w in self.writes.items():
-                if w[3] == "final" and w[2] and len(odd) < 10:
+                if w[2] and w[3] in ("final", "lost_at_crash") and len(odd) < 10:
                     views = [await h.call("status", e) for h in self.hosts]
-                    if any(not v or (v["stage"], v["applied"]) != ("final", True) for v in views):
-                        odd.append([e, w[0].addr, w[2], views])
+                    counted = w[3] == "final"  # an unknown or voided reply has no "applied"
+                    if any(bool(v and v["stage"] == "final" and v.get("applied")) != counted for v in views):
+                        odd.append([e, w[0].addr, w[2], w[3], views])
             self.fail(f"after {label}: d is {d}, but the deposits that took effect add to {self.applied_d}; "
-                      f"counted, but not final and applied on every node: {json.dumps(odd)}")
+                      f"deposits some node sees otherwise than counted: {json.dumps(odd)}")
         lat = sorted(self.final_lat)
         q = lambda p: round(lat[min(len(lat) - 1, int(p * len(lat)))] * 1e3) if lat else None  # noqa: E731
         res = {h.addr: h.resources() for h in self.hosts}
@@ -499,7 +501,10 @@ class Soak:
                     except Exception as e:  # noqa: BLE001
                         self.fail(f"{name}: not reverted: {e}")
                     self.log(event="reverted", name=name)
-                    await self.settle(name)
+                    try:
+                        await self.settle(name)
+                    except Exception as e:  # noqa: BLE001 - a check that crashes fails; the run goes on
+                        self.fail(f"after {name}: the check crashed: {e!r}")
         finally:
             stop.set()
             for t in bg:
