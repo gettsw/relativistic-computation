@@ -93,8 +93,12 @@ class Host:
                 "--retire", str(self.cfg["retire"]), *args]
         if self.ssh:
             line = " ".join(map(shlex.quote, argv))
-            self.sh(f"mkdir -p {shlex.quote(self.data)}; nohup {line} </dev/null >>{shlex.quote(self.data)}/daemon.log 2>&1 &",
-                    check=True)
+            cmd = f"mkdir -p {shlex.quote(self.data)}; nohup {line} </dev/null >>{shlex.quote(self.data)}/daemon.log 2>&1 &"
+            try:
+                self.sh(cmd, check=True)
+            except subprocess.TimeoutExpired:  # ssh to a JARVIS node hangs now and then: once more, unless it started
+                if not self.running():
+                    self.sh(cmd, check=True)
         else:
             self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stderr=self.log)
 
@@ -154,8 +158,11 @@ class Host:
     def resources(self):
         """RSS (MB), open files, state.json size (KB) of the daemon, or None if it isn't running."""
         pid = f"$(pgrep -f {self.pat} | head -1)" if self.ssh else str(self.proc.pid if self.proc else 0)
-        out = self.sh(f"p={pid}; [ -d /proc/$p ] && echo $(grep VmRSS /proc/$p/status | awk '{{print $2}}') "
-                      f"$(ls /proc/$p/fd | wc -l) $(stat -c %s {shlex.quote(self.data)}/state.json 2>/dev/null || echo 0)")
+        try:
+            out = self.sh(f"p={pid}; [ -d /proc/$p ] && echo $(grep VmRSS /proc/$p/status | awk '{{print $2}}') "
+                          f"$(ls /proc/$p/fd | wc -l) $(stat -c %s {shlex.quote(self.data)}/state.json 2>/dev/null || echo 0)")
+        except subprocess.TimeoutExpired:  # only a measurement: don't fail a check over a slow ssh
+            return None
         parts = out.split()
         return dict(rss_mb=int(parts[0]) / 1024, fds=int(parts[1]), state_kb=int(parts[2]) / 1024) if len(parts) == 3 else None
 
@@ -178,7 +185,9 @@ class Soak:
         self.rng = random.Random(a.seed)
         self.writes = {}       # id -> [host, t, amount on d (0: not a d deposit), stage]
         self.lost_at_crash = 0
+        self.stuck = 0         # checks that didn't settle; the first few save the nodes' data
         self.applied_d = 0     # deposits on d that took effect, as final
+        self.in_doubt = []     # amounts of deposits sent whose reply never came (killed mid-call): may have taken effect
         self.low = {}          # host -> highest d checkpoint seen (it must never go down)
         self.failures, self.final_lat = [], []
         self.down = set()      # hosts whose daemon is stopped or paused for a fault
@@ -222,6 +231,8 @@ class Soak:
                 continue
             if eid:
                 self.writes[eid] = [h, t, op[2] if d else 0, "tentative"]
+            elif d:
+                self.in_doubt.append(op[2])
 
     async def watch(self, stop):
         """Every second: d's checkpoint never goes down; resolve writes that became final."""
@@ -307,24 +318,37 @@ class Soak:
                          for s in states]
                 self.fail(f"after {label}: not settled in {calm:.0f} s ({len(set(cps))} checkpoints, "
                           f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final): {json.dumps(views)}")
+                self.stuck += 1
+                if self.stuck <= 3:  # keep the nodes' state for a post-mortem: a replace wipes it later
+                    to = os.path.abspath(f"{self.out.name}.stuck{self.stuck}")
+                    for h in self.hosts:
+                        try:
+                            h.sh(f"mkdir -p {shlex.quote(to)} && cp -r {shlex.quote(h.data)} {shlex.quote(f'{to}/{h.k}')}")
+                        except subprocess.TimeoutExpired:
+                            pass
                 return
         d = json.loads(cps[0]).get("d", 0)
-        if d != self.applied_d:  # which deposits does some node now see otherwise than counted?
+        gap, in_doubt = d - self.applied_d, len(self.in_doubt)
+        if gap and not 0 < gap <= sum(self.in_doubt):  # which deposits does some node see otherwise than counted?
             odd = []
             for e, w in self.writes.items():
                 if w[2] and w[3] in ("final", "lost_at_crash") and len(odd) < 10:
                     views = [await h.call("status", e) for h in self.hosts]
-                    counted = w[3] == "final"  # an unknown or voided reply has no "applied"
-                    if any(bool(v and v["stage"] == "final" and v.get("applied")) != counted for v in views):
+                    counted = w[3] == "final"  # a node that forgot it (replaced, or past its checkpoint) says unknown
+                    if any(v and v["stage"] != "unknown" and bool(v["stage"] == "final" and v.get("applied")) != counted
+                           for v in views):
                         odd.append([e, w[0].addr, w[2], w[3], views])
-            self.fail(f"after {label}: d is {d}, but the deposits that took effect add to {self.applied_d}; "
-                      f"deposits some node sees otherwise than counted: {json.dumps(odd)}")
+            self.fail(f"after {label}: d is {d}, but the deposits that took effect add to {self.applied_d} "
+                      f"(+ up to {sum(self.in_doubt)} sent without a reply); deposits some node sees otherwise "
+                      f"than counted: {json.dumps(odd)}")
+        # settled, so every deposit sent is decided; a mismatch is reported once, not at every check after
+        self.applied_d, self.in_doubt = d, []
         lat = sorted(self.final_lat)
         q = lambda p: round(lat[min(len(lat) - 1, int(p * len(lat)))] * 1e3) if lat else None  # noqa: E731
         res = {h.addr: h.resources() for h in self.hosts}
         voided = sum(w[3] == "voided" for w in self.writes.values())
         self.log(event="settled", after=label, settle_s=round(time.time() - t0, 2), writes=len(self.writes),
-                 voided=voided, lost_at_crash=self.lost_at_crash, d=d, final_p50_ms=q(0.5), final_p99_ms=q(0.99), resources=res)
+                 voided=voided, lost_at_crash=self.lost_at_crash, in_doubt=in_doubt, d=d, final_p50_ms=q(0.5), final_p99_ms=q(0.99), resources=res)
         self.final_lat = []
         # forget resolved writes, so a multi-day run doesn't grow
         self.writes = {e: w for e, w in self.writes.items() if w[3] == "tentative"}
