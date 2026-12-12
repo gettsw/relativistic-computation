@@ -100,7 +100,16 @@ balance never went negative.
 Look at what B told its client in the first step: "yes". After the swap, that withdrawal turned out
 to have no effect. **A quick "yes" means "recorded", not "final".** An answer becomes final once the
 event is filed away (step 5), and the daemon reports both: `state` (everything seen so far) and
-`checkpoint` (final).
+`checkpoint` (final). For one write, `status(id)` says whether it took effect so far, and
+`await final(id)` waits until that answer can't change (usually about one note-trade later). Act
+on the quick answer only if you can undo it; wait for `final` before anything you can't, like
+money leaving the system:
+
+```python
+eid = await node0.write("withdraw_if", "alice", 80)
+if await node0.final(eid):     # False if another computer's withdrawal got there first
+    pay_out(80)                # raises rfsa_client.Voided if the write was cancelled by an eviction
+```
 
 This isn't a bug that better engineering could remove. When an operation depends on the current
 state, like "withdraw only if the money is there", a system can give either an instant answer or a
@@ -173,9 +182,13 @@ hardware.
 
 | Clients at once | Writes per second (Windows / Linux) | Typical time per write (median) | Slow writes (99th percentile) |
 |---:|---:|---:|---:|
-| 1 | 31,227 / 16,988 | 0.025 / 0.047 ms | 0.085 / 0.137 ms |
-| 10 | 77,029 / 63,567 | 0.108 / 0.124 ms | 0.226 / 0.460 ms |
-| 50 | 86,609 / 79,849 | 0.497 / 0.482 ms | 3.6 / 5.8 ms |
+| 1 | 26,815 / 12,241 | 0.028 / 0.049 ms | 0.088 / 0.162 ms |
+| 10 | 58,838 / 48,373 | 0.133 / 0.129 ms | 0.273 / 0.412 ms |
+| 50 | 63,666 / 64,663 | 0.640 / 0.477 ms | 7.9 / 13.0 ms |
+
+Each write is handed to the operating system before it goes to the other computers (see
+[Surviving crashes](#surviving-crashes)). That costs 14–26% of these numbers, against an earlier
+build that didn't.
 
 | Healing a split between 3 computers, 10 tries | fastest | median | slowest |
 |---|---:|---:|---:|
@@ -191,6 +204,10 @@ hardware.
 - Everything ran on one computer, so there was no real network delay. Across real networks the
   numbers will be slower.
 
+**On a lossy LAN** (5 computers, 1 ms delay, simulated packet loss; RESULTS.md section 15), a write
+is on a majority within 40 ms (99th percentile) at 5% loss, and final (`final()` returns) within
+369 ms. At 10% and 15% loss, final takes up to 0.7 s and 1.5 s.
+
 ## Surviving crashes
 
 Every event is also appended to a log file on disk. Before each 50 ms note-trade, the computer
@@ -202,6 +219,15 @@ Every 30 seconds it also saves a full checkpoint and starts the log fresh.
 A write can only be lost if its computer crashes within about 50 ms of accepting it **and** no
 other computer had received it yet.
 
+A computer hands each of its own writes to the operating system before sending it to the others,
+so killing its process can't make it forget a write they have. A power cut or kernel crash can:
+the last 50 ms of writes may have reached the others but not its disk. After one, wipe that
+computer's `--data` folder and bring it back with `--join`, as a new computer.
+
+If its disk fails (full, or an I/O error), a computer stops trading notes and filing events away
+until a checkpoint succeeds again. If a write that a final answer or a received snapshot depends on
+fails, it stops (exit status 1) before anyone hears that answer. Restart it once the disk is fixed.
+
 ## Current limitations (v0.1)
 
 - **Final answers need every computer, unless you pass `--evict MS`.** Without it, if one
@@ -212,18 +238,27 @@ other computer had received it yet.
   it is too big for one UDP packet, so `--evict` also needs the TCP port of each peer address).
 - **Joining is one at a time, and not undone.** A new computer joins a running cluster with
   `--join` (see the quick start); the others vote it in, one per round, without restarting.
-  A computer that leaves for good stays on everyone's list as voted out: the vote needs a
-  majority of the current members, not of everyone ever listed, so it doesn't block later
-  changes, but nothing removes the entry. If two members disagree about a change in the same
-  round (one votes to add a computer while another votes to remove a silent one), that round
-  stalls and no further membership change happens. Writes and final answers keep working.
+  A computer that leaves for good stays on everyone's list as voted out, unless you pass
+  `--retire MS` (with `--evict`): the others then retire a computer that has been voted out that
+  long. Its leftover writes are dropped everywhere, nothing more is sent to it, and its address is
+  free again: the same machine, or another at that address, comes back with `--join` as a new
+  computer. A computer that loses its `--data` folder must come back that way too. If members vote for different changes in the same
+  round (one to add a computer while another removes a silent one), the round is abandoned once
+  no change can win it, and they vote again, removals first. Computers lost together are voted
+  out together: members wait until all of them are silent. One case still hangs: a computer
+  dies after every other member has voted for a change that also needs its vote (it may have
+  decided that change before dying). Membership changes then stop; writes keep working.
 - **Computers prove membership with a shared key, but traffic is not encrypted.** Every message
   between computers carries an HMAC-SHA256 tag made with the cluster key (`--key-file`), and
   anything without a valid tag is dropped, so only computers holding the key can join or talk to
-  the cluster. But anyone on the network can read the traffic, and could replay a message they
-  captured (harmless for events, which are deduplicated, but a replayed old message is accepted).
+  the cluster. But anyone on the network can read the traffic, and can replay a message they
+  captured. Replays can't change the data (events are named by their hash and deduplicated, old
+  frontier notes only repeat what was true, and an old snapshot is refused or can't move a
+  checkpoint back), but they can cost bandwidth (each replayed sync request is answered again) and
+  a replayed join request can admit a computer that never shows up, until it is voted out.
   Anyone holding the key is a full member: keep it secret, and change it on every computer at once
-  (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard.
+  (a restart) if it leaks. For encryption, run the cluster over a VPN such as WireGuard
+  ([Deploying on several computers](#deploying-on-several-computers)).
 - **No rolling upgrades.** Each reference to an event now carries its author, sequence number and
   height beside its id, so computers on this version can't talk to earlier ones, and an earlier
   `state.json` won't load. Upgrade every computer at once, starting from empty `--data` folders.
@@ -297,9 +332,10 @@ rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --key-fil
 The others vote it in as computer 3 and send it a copy of their state; it refuses writes until
 then (about one heartbeat). It remembers this in `node3`, so restart it with the same command.
 
-`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has
-`state()`, `block(peers)` (pretends the network to those computers is cut, handy for experiments),
-and `updates()`, a live feed of new events. Stop a daemon with Ctrl-C; it saves first and picks up
+`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`, and returns the write's id.
+The client also has `status(id)` and `final(id)` (see [The catch](#the-catch)), `state()`,
+`block(peers)` (pretends the network to those computers is cut, handy for experiments), and
+`updates()`, a live feed of new events, final outcomes and changed tentative outcomes. Stop a daemon with Ctrl-C; it saves first and picks up
 where it left off next time. Run `rfsa-daemon` with no arguments to see every option.
 
 To run the key-value register instead, start every computer with `--app kv` (and no `--accounts`),
@@ -309,6 +345,57 @@ then send its operations with `write_op`:
 await node0.write_op({"op": "put", "key": "color", "val": "blue"})
 await node0.write_op({"op": "cas", "key": "leader", "expect": None, "val": "node0"})  # only if absent
 ```
+
+## Deploying on several computers
+
+RFSA is built for a small cluster (3 to 7 computers) on a network you trust. The cluster key keeps
+outsiders from talking to it, but traffic is readable, so put the computers on a private network:
+a LAN or cloud VPC you control, or a WireGuard tunnel between them. WireGuard also hides replays
+from anyone outside the tunnel.
+
+**1. A WireGuard tunnel** (one interface per computer; repeat the `[Peer]` block for each other
+computer). On computer 1:
+
+```ini
+# /etc/wireguard/wg0.conf
+[Interface]
+Address = 10.10.0.1/24
+ListenPort = 51820
+PrivateKey = <computer 1's private key>   # wg genkey | tee private.key | wg pubkey > public.key
+
+[Peer]
+PublicKey = <computer 2's public key>
+Endpoint = 192.0.2.2:51820
+AllowedIPs = 10.10.0.2/32
+PersistentKeepalive = 25
+```
+
+```bash
+sudo wg-quick up wg0
+```
+
+**2. Open the RFSA port on the tunnel only.** Each computer uses one port for UDP, and with
+`--evict` or `--join` for TCP as well (big snapshots):
+
+```bash
+sudo ufw allow in on wg0 to any port 7000 proto udp && sudo ufw allow in on wg0 to any port 7000 proto tcp
+```
+
+**3. Start each computer on its tunnel address**, with the same key, peers and accounts everywhere.
+`--evict` lets the others carry on without a computer that has gone silent, and `--retire` drops a
+computer that stays gone, so it can be replaced:
+
+```bash
+rfsa-daemon --id 0 --peers 10.10.0.1:7000,10.10.0.2:7000,10.10.0.3:7000 --data /var/lib/rfsa   --key-file /etc/rfsa/cluster.key --accounts alice=100,bob=100 --evict 3000 --retire 600000
+```
+
+Copy the key file to each computer over a channel you trust (it is a full member's credential),
+readable only by the account the daemon runs as. Clients talk to their own computer's daemon
+through the local socket in `--data` (or the named pipe on Windows), never over the network.
+
+**Replacing a computer.** If one dies for good, the others vote it out after `--evict` and retire
+it after `--retire`. Start the new machine with `--listen` (any address, the old one included) and
+`--join` pointing at a running computer, and an empty `--data`.
 
 ## Plugging in your own application
 

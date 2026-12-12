@@ -28,7 +28,7 @@ impl StateMachine for KvStore {
         match op {
             KvOp::Put { key, val } => drop(self.0.insert(key.clone(), val.clone())),
             KvOp::Cas { key, expect, val } if self.0.get(key) == expect.as_ref() => drop(self.0.insert(key.clone(), val.clone())),
-            KvOp::Cas { .. } => {} // lost the race
+            KvOp::Cas { .. } => return Err(io::Error::other("cas: value changed")), // lost the race: a no-op
         }
         Ok(())
     }
