@@ -38,6 +38,10 @@ async def main(exe):
             msg = await asyncio.wait_for(anext(feed), 2)
             assert msg["event"]["id"] == eid and msg["event"]["payload"]["amt"] == 5, msg
             assert (await c.state())["state"] == {"a": 105}
+            assert await c.final(eid) is True  # a cluster of one: final at the next compaction
+            no = await c.write("withdraw_if", "a", 1000)
+            assert (await c.status(no))["applied"] is False and await c.final(no) is False
+            assert (await c.status("0" * 32))["stage"] == "unknown"
             try:
                 await c.write("deposit", "nope", 1)
                 raise AssertionError("unknown account accepted")

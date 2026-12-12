@@ -54,7 +54,7 @@ impl StateMachine for BankLedger {
             Kind::Deposit => *b = b.checked_add(op.amt).ok_or_else(overflow)?,
             Kind::Withdraw => *b = b.checked_sub(op.amt).ok_or_else(overflow)?,
             Kind::WithdrawIf if *b >= op.amt => *b -= op.amt,
-            Kind::WithdrawIf => {} // rejected: not enough funds
+            Kind::WithdrawIf => return Err(io::Error::other("not enough funds")), // a no-op, reported
         }
         Ok(())
     }

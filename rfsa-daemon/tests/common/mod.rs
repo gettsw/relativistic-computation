@@ -47,9 +47,15 @@ impl Daemon {
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("bad reply to {c}: {line:?}"))
     }
 
-    pub fn write(&mut self, op: &str, acct: &str, amt: i64) {
+    /// The new event's id.
+    pub fn write(&mut self, op: &str, acct: &str, amt: i64) -> String {
         let r = self.cmd(json!({"cmd": "write", "payload": {"op": op, "acct": acct, "amt": amt}}));
-        assert!(r["id"].is_string(), "{r}");
+        r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    }
+
+    /// {"stage", "applied"}: what became of write `id` here.
+    pub fn status(&mut self, id: &str) -> Value {
+        self.cmd(json!({"cmd": "status", "id": id}))
     }
 
     pub fn state(&mut self) -> Value {
@@ -58,6 +64,10 @@ impl Daemon {
 
     pub fn block(&mut self, peers: &[usize]) {
         self.cmd(json!({"cmd": "block", "peers": peers}));
+    }
+
+    pub fn loss(&mut self, rate: f64) -> Value {
+        self.cmd(json!({"cmd": "loss", "rate": rate}))
     }
 
     pub fn shutdown(&mut self) {

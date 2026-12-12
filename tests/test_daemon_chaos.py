@@ -6,7 +6,8 @@ client talks over Unix sockets, which netem doesn't touch. For each profile: a f
 Poisson writes at random nodes, then netem off and every node must hold every write with identical
 balances. Durable = delivered on a majority, timed from the write call via each node's subscription.
 
-    --profiles calm chaos severe   --nodes 5 [20 50 ...]   --rate 200 (writes/s)   --secs 5
+    --profiles calm chaos severe [lan1 lan5 lan10 lan15]   --nodes 5 [20 50 ...]   --rate 200 (writes/s)
+    --secs 5
 Over the load window it also reports CPU used by all daemons (in cores), loopback bytes delivered
 per node per second, and the namespace's UDP error counters: RcvbufErrors are datagrams dropped
 because a daemon's receive buffer was full, on top of netem's deliberate loss.
@@ -29,7 +30,13 @@ PROFILES = {
     "calm": "delay 5ms",
     "chaos": "delay 100ms 50ms loss 10%",
     "severe": "delay 200ms 100ms loss 15%",
+    # a LAN or a WireGuard tunnel inside one site, losing packets (ROADMAP.md item 5)
+    "lan1": "delay 1ms loss 1%",
+    "lan5": "delay 1ms loss 5%",
+    "lan10": "delay 1ms loss 10%",
+    "lan15": "delay 1ms loss 15%",
 }
+DEFAULT = ["calm", "chaos", "severe"]
 
 
 def netem(spec):
@@ -72,6 +79,7 @@ async def run(exe, profile, n, rate, secs, tmp):
     peers = ",".join(f"127.0.0.1:{p}" for p in ports)
     procs, clients, logs, subs = [], [], [], []
     seen, sent = {}, {}  # event id -> [delivery times]; event id -> write call time
+    origin, finals = {}, {}  # event id -> node written to; (node, event id) -> when it folded there
     key = os.path.join(tmp, "cluster.key")
     with open(key, "w") as f:
         f.write(secrets.token_hex(32))
@@ -85,10 +93,13 @@ async def run(exe, profile, n, rate, secs, tmp):
             procs.append(subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stderr=logs[-1]))
             clients.append(await part.connect(path))
 
-        async def watch(c):
+        async def watch(i, c):
             async for u in await c.updates():
-                seen.setdefault(u["event"]["id"], []).append(time.perf_counter())
-        subs = [asyncio.create_task(watch(c)) for c in clients]
+                if "event" in u:
+                    seen.setdefault(u["event"]["id"], []).append(time.perf_counter())
+                elif "final" in u:
+                    finals[i, u["final"]] = time.perf_counter()
+        subs = [asyncio.create_task(watch(i, c)) for i, c in enumerate(clients)]
         await asyncio.sleep(0.2)  # subscriptions are in place before any write
 
         netem(PROFILES[profile])
@@ -101,7 +112,7 @@ async def run(exe, profile, n, rate, secs, tmp):
             async with locks[i]:
                 t = time.perf_counter()
                 eid = await clients[i].write(op, acct, amt)
-                sent[eid] = t
+                sent[eid], origin[eid] = t, i
                 acks.append(time.perf_counter() - t)
 
         tasks, end = [], time.perf_counter() + secs
@@ -124,11 +135,16 @@ async def run(exe, profile, n, rate, secs, tmp):
                 break
             await asyncio.sleep(0.01)
         settle = time.perf_counter() - t_heal
+        # the slowest writes fold last: wait for every final notice, or the percentile leaves them out
+        while time.perf_counter() - t_heal < 25 and any((origin[e], e) not in finals for e in sent):
+            await asyncio.sleep(0.01)
         q = n // 2 + 1
         durable = [sorted(seen[e])[q - 1] - t for e, t in sent.items() if len(seen.get(e, ())) >= q]
+        final = [finals[origin[e], e] - t for e, t in sent.items() if (origin[e], e) in finals]  # at the node written to
+        no_final = len(sent) - len(final)  # notices never seen (a lagging subscriber drops some)
         return dict(profile=profile, nodes=n, cores=cores, client=client, kb_node_s=kb_node_s, udp=udp, writes=len(sent), durable_per_s=len(durable) / secs,
                     ack_p99=pct(acks, 99) * 1e3, p50=pct(durable, 50) * 1e3, p95=pct(durable, 95) * 1e3,
-                    p99=pct(durable, 99) * 1e3, lost=len(sent) - sum(len(seen.get(e, ())) == n for e in sent),
+                    p99=pct(durable, 99) * 1e3, final50=pct(final, 50) * 1e3, final99=pct(final, 99) * 1e3, no_final=no_final, lost=len(sent) - sum(len(seen.get(e, ())) == n for e in sent),
                     converged=all(s["delivered"] == len(sent) and s["state"] == ss[0]["state"] for s in ss),
                     settle_ms=settle * 1e3, rss_mb=max(peak_rss_kb(p.pid) for p in procs) / 1024)
     finally:
@@ -145,17 +161,19 @@ async def run(exe, profile, n, rate, secs, tmp):
 
 async def main(a):
     rows = []
-    print("| nodes | profile | writes | durable/s | local ack p99 ms | durable p50 / p95 / p99 ms | lost "
-          "| converged | settle ms | peak RSS MB | CPU cores (client) | KB/node/s | UDP rcvbuf / sndbuf / in errors |"
-          "\n|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
+    print("| nodes | profile | writes | durable/s | local ack p99 ms | durable p50 / p95 / p99 ms | final p50 / p99 ms "
+          "| lost | converged | settle ms | peak RSS MB | CPU cores (client) | KB/node/s | UDP rcvbuf / sndbuf / in errors |"
+          "\n|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
     with tempfile.TemporaryDirectory(prefix="rfsa-chaos-") as tmp:
         for n in a.nodes:
             for profile in a.profiles:
                 r = await run(a.daemon, profile, n, a.rate, a.secs, tmp)
                 rows.append(r)
                 u = r["udp"]
+                unseen = f" ({r['no_final']} unseen)" if r["no_final"] else ""
                 print(f"| {n} | {profile} | {r['writes']} | {r['durable_per_s']:.0f} | {r['ack_p99']:.1f} "
-                      f"| {r['p50']:.0f} / {r['p95']:.0f} / {r['p99']:.0f} | {r['lost']} | {r['converged']} "
+                      f"| {r['p50']:.0f} / {r['p95']:.0f} / {r['p99']:.0f} | {r['final50']:.0f} / {r['final99']:.0f}{unseen} "
+                      f"| {r['lost']} | {r['converged']} "
                       f"| {r['settle_ms']:.0f} | {r['rss_mb']:.1f} | {r['cores']:.2f} ({r['client']:.2f}) | {r['kb_node_s']:.0f} "
                       f"| {u['RcvbufErrors']} / {u['SndbufErrors']} / {u['InErrors']} |", flush=True)
     bad = [f"{r['nodes']} nodes {r['profile']}" for r in rows if r["lost"] or not r["converged"]]
@@ -167,7 +185,7 @@ async def main(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("daemon", nargs="?")
-    ap.add_argument("--profiles", nargs="+", default=list(PROFILES), choices=PROFILES)
+    ap.add_argument("--profiles", nargs="+", default=DEFAULT, choices=PROFILES)
     ap.add_argument("--nodes", type=int, nargs="+", default=[5])
     ap.add_argument("--rate", type=float, default=200.0)
     ap.add_argument("--secs", type=float, default=5.0)
