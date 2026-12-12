@@ -41,6 +41,8 @@ pub struct Snapshot {
     pub base: Vec<u8>,
     #[serde(default)]
     pub folded: Option<Key>, // how far base goes
+    #[serde(default)]
+    pub fseq: BTreeMap<usize, u64>, // author -> highest seq folded
     pub store: Vec<CausalEvent>, // in insertion order
     #[serde(default)]
     pub count: u64,
@@ -52,6 +54,11 @@ pub struct Snapshot {
 pub fn quorum(n: usize) -> usize {
     n / 2 + 1 // any two quorums share a node
 }
+
+/// Adverts a member waits before proposing again after a dead epoch it didn't lead.
+const DEFER: u32 = 3;
+/// Of t_evict: a member this long silent may be dying, so changes that need it wait.
+const QUIET: f64 = 0.25;
 
 /// Upper bound on node ids, so a peer's id can't make this node grow a table without limit.
 pub const MAX_NODES: usize = 1 << 16;
@@ -235,6 +242,12 @@ pub struct Node<S: StateMachine> {
     served: BTreeMap<usize, f64>, // when each was last sent one
     #[serde(default)]
     void: BTreeMap<usize, Vec<Gap>>,
+    #[serde(default)]
+    defer: u32, // adverts left before it may propose again (dead epochs)
+    #[serde(default)]
+    reask: bool, // evicted, asking back in: ask again once defer runs out
+    #[serde(default)]
+    fseq: BTreeMap<usize, u64>, // author -> highest seq folded here
 }
 
 impl<S: StateMachine> Node<S> {
@@ -268,6 +281,9 @@ impl<S: StateMachine> Node<S> {
             pinned: BTreeSet::new(),
             served: BTreeMap::new(),
             void: BTreeMap::new(),
+            defer: 0,
+            reask: false,
+            fseq: BTreeMap::new(),
         }
     }
 
@@ -306,9 +322,11 @@ impl<S: StateMachine> Node<S> {
                 self.compact(cx);
                 cx.sim.at(50.0, Action::Compact(i));
             }
-            Action::Emit(_, payload) => {
+            // evicted: writes are refused until it is back in, as the ingress refuses them
+            Action::Emit(_, payload) if !self.out.contains(&self.i) || payload["op"] == "evict" => {
                 self.emit(payload, cx);
             }
+            Action::Emit(..) => {}
             Action::Deliver { src, msg, .. } => self.on_msg(src, msg, cx),
             Action::Fetch { pid, target, .. } => self.fetch(pid, target, cx),
             Action::Sync { src, tips, .. } => self.sync(src, tips, cx),
@@ -362,6 +380,14 @@ impl<S: StateMachine> Node<S> {
             cx.send(None, &self.addr, seed, Msg::Hello(self.addr.clone()), self.addr.len() + 8);
             return;
         }
+        self.defer = self.defer.saturating_sub(1);
+        if self.reask && self.defer == 0 {
+            self.reask = false;
+            if self.out.contains(&self.i) && self.my_vote.is_none() {
+                let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
+                self.vote((back, vec![]), cx);
+            }
+        }
         let tips = self.tips.clone();
         for j in (0..self.n).filter(|&j| j != self.i) {
             self.send(j, Msg::Frontier(tips.clone()), (HASH + REF) * tips.len() + 8, cx);
@@ -370,17 +396,40 @@ impl<S: StateMachine> Node<S> {
     }
 
     // --- membership
-    /// Vote out peers silent for longer than t_evict, if enough members remain to decide it.
+    /// Members this node hasn't heard from for longer than frac * t_evict.
+    fn silent(&self, frac: f64, cx: &Ctx) -> BTreeSet<usize> {
+        let Some(t_evict) = cx.t_evict else { return BTreeSet::new() };
+        let quiet = |j: &usize| *j != self.i && cx.sim.t - self.heard(*j) > frac * t_evict;
+        self.members().into_iter().filter(quiet).collect()
+    }
+
+    fn others_voted(&self) -> bool {
+        self.votes.get(&self.epoch).is_some_and(|vs| vs.keys().any(|&v| v != self.i))
+    }
+
+    /// Second an open change if this node agrees; otherwise vote out peers silent for longer than
+    /// t_evict, if enough members remain to decide it; otherwise, if an open vote would evict a
+    /// member this node still hears, vote for no change.
     fn check_members(&mut self, cx: &mut Ctx) {
-        let Some(t_evict) = cx.t_evict else { return };
-        if self.my_vote.is_some() || self.out.contains(&self.i) {
+        if cx.t_evict.is_none() || self.my_vote.is_some() || self.out.contains(&self.i) {
+            return;
+        }
+        self.tally(cx);
+        if self.my_vote.is_some() {
             return;
         }
         let mut out = self.out.clone();
-        out.extend((0..self.n).filter(|&j| j != self.i && cx.sim.t - self.heard(j) > t_evict));
+        out.extend(self.silent(1.0, cx));
         let mem = self.members();
-        if out != self.out && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len()) {
-            self.vote((out, vec![]), cx);
+        if out != self.out && self.defer == 0 && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len()) {
+            return self.vote((out, vec![]), cx);
+        }
+        // an open vote would evict a member this node still hears: vote for no change, so the
+        // epoch can end (else that vote holds back the folding of the member's events for good)
+        let quiet = self.silent(QUIET, cx);
+        let hears = |j: &usize| mem.contains(j) && !quiet.contains(j);
+        if self.votes.get(&self.epoch).is_some_and(|vs| vs.values().any(|ev| vote_out(ev).keys().any(hears))) {
+            self.vote((self.out.clone(), vec![]), cx);
         }
     }
 
@@ -413,11 +462,22 @@ impl<S: StateMachine> Node<S> {
                 self.decide(k, &vs, cx.sim.t);
                 continue;
             }
+            if Self::dead(&keys, &mem) {
+                self.die(&keys, &mem, cx);
+                continue;
+            }
+            // second: a peer asking back in or the sponsor's admission, unless a member they need
+            // has gone quiet (its vote may never come); or an eviction this node agrees with
+            let mut evict = self.out.clone();
+            evict.extend(self.silent(1.0, cx));
+            let quiet = !self.silent(QUIET, cx).is_empty();
             let back = keys.iter().find(|(v, k)| {
                 let mut rest = self.out.clone();
                 rest.remove(v);
-                self.out.contains(v) && k.0 == rest && k.1.is_empty()
-                    || mem.contains(v) && !k.1.is_empty() && k.0 == self.out
+                (self.out.contains(v) && k.0 == rest && k.1.is_empty()
+                    || mem.contains(v) && !k.1.is_empty() && k.0 == self.out)
+                    && !quiet
+                    || mem.contains(v) && k.1.is_empty() && self.out.is_subset(&k.0) && self.out != k.0 && k.0.is_subset(&evict)
             });
             if let Some((_, k)) = back.filter(|_| self.my_vote.is_none() && !self.out.contains(&self.i)) {
                 self.vote(k.clone(), cx);
@@ -427,14 +487,58 @@ impl<S: StateMachine> Node<S> {
         }
     }
 
+    /// No change can win this epoch any more: each one voted for needs a member who voted
+    /// otherwise, and fewer than a quorum of members are left to vote for a new one.
+    fn dead(keys: &BTreeMap<usize, Change>, mem: &[usize]) -> bool {
+        let lost = |k: &Change| mem.iter().any(|j| !k.0.contains(j) && keys.get(j).is_some_and(|x| x != k));
+        keys.values().all(lost) && mem.iter().filter(|j| !keys.contains_key(j)).count() < quorum(mem.len())
+    }
+
+    /// Move on from a dead epoch with no change. A node asking back in asks again: the lowest-id
+    /// one at once, each other one DEFER adverts later per place behind it, so members second the
+    /// first one's vote before the others' arrive and two returns don't split the epoch again.
+    fn die(&mut self, keys: &BTreeMap<usize, Change>, mem: &[usize], cx: &mut Ctx) {
+        cx.stats.inc("dead_epochs", 1);
+        let lead = keys.iter().find(|(v, _)| mem.contains(v)).map(|(_, k)| k.clone());
+        let mine = self.my_vote.clone().map(|out| (out, self.my_add.clone()));
+        let mut rest = self.out.clone();
+        rest.remove(&self.i);
+        let back = (rest.clone(), vec![]);
+        let askers: Vec<usize> = (keys.iter())
+            .filter(|(v, k)| {
+                let mut rest = self.out.clone();
+                rest.remove(v);
+                self.out.contains(v) && k.0 == rest && k.1.is_empty()
+            })
+            .map(|(&v, _)| v)
+            .collect(); // ascending: keys is a BTreeMap
+        self.votes.remove(&self.epoch);
+        self.epoch += 1;
+        self.my_vote = None;
+        self.my_add.clear();
+        self.defer = if mine.is_some() && mine != lead { DEFER } else { 0 };
+        if self.out.contains(&self.i) && mine == Some(back) {
+            match askers.iter().position(|&v| v == self.i).unwrap_or(0) {
+                0 => self.vote((rest, vec![]), cx),
+                place => (self.defer, self.reask) = (DEFER * place as u32, true),
+            }
+        }
+    }
+
     fn decide(&mut self, (out, add): Change, vs: &BTreeMap<usize, CausalEvent>, t: f64) {
         let stay: Vec<usize> = self.members().into_iter().filter(|v| !out.contains(v)).collect();
         for &j in out.difference(&self.out) {
             // only what every voter had seen from j still counts
             let cut = stay.iter().map(|v| vote_out(&vs[v])[&j]).min().unwrap();
-            self.void.entry(j).or_default().push((cut, None, self.epoch));
+            // j's vote back in may be here already, delivered with the votes that put it out
+            let later = self.votes.range(self.epoch + 1..).filter_map(|(_, vs)| vs.get(&j));
+            let hi = later.map(|ev| ev.seq).min();
+            self.void.entry(j).or_default().push((cut, hi, self.epoch));
             let ids: Vec<String> = (self.ledger.live.iter())
-                .filter(|(eid, e)| e.1 == j && self.store[*eid].1.seq > cut)
+                .filter(|(eid, e)| {
+                    let seq = self.store[*eid].1.seq;
+                    e.1 == j && cut < seq && hi.is_none_or(|h| seq < h)
+                })
                 .map(|(eid, _)| eid.clone())
                 .collect();
             for eid in ids {
@@ -474,8 +578,9 @@ impl<S: StateMachine> Node<S> {
         if sponsor != self.i {
             let size = addr.len() + 8;
             self.send(sponsor, Msg::Hello(addr), size, cx);
-        } else if self.my_vote.is_none() {
-            // busy with another change this epoch: the newcomer asks again
+        } else if self.my_vote.is_none() && self.defer == 0 && !self.others_voted() && self.silent(QUIET, cx).is_empty() {
+            // otherwise busy with another change this epoch, or a member is quiet (evictions first:
+            // admitting needs every member's vote): the newcomer asks again
             self.vote((self.out.clone(), vec![addr]), cx);
         }
     }
@@ -492,10 +597,10 @@ impl<S: StateMachine> Node<S> {
         gaps.into_iter().any(|&(lo, hi, _)| lo < seq && hi.is_some_and(|h| seq < h))
     }
 
-    /// Event `eid` is gone, or at or below the checkpoint's greatest key, so it is folded or void:
-    /// nothing it names is still to apply.
-    fn settled(&self, eid: &str, (author, seq, height): Ref) -> bool {
-        self.gone(author, seq) || self.ledger.folded.as_ref().is_some_and(|f| (height, author, eid) <= (f.0, f.1, &f.2))
+    /// Event `eid` is gone, or folded here (or folded past, as a no-op): nothing it names is still to
+    /// apply. An author's events fold in seq order, each descending from the one before.
+    fn settled(&self, _eid: &str, (author, seq, _): Ref) -> bool {
+        self.gone(author, seq) || self.fseq.get(&author).is_some_and(|&f| seq <= f)
     }
 
     fn has(&self, eid: &str, r: Option<Ref>) -> bool {
@@ -543,6 +648,7 @@ impl<S: StateMachine> Node<S> {
             void: self.void.clone(),
             base,
             folded: self.ledger.folded.clone(),
+            fseq: self.fseq.clone(),
             store: store.into_iter().map(|(_, e)| e.clone()).collect(),
             count: self.count,
             tips: self.tips.clone(),
@@ -568,6 +674,7 @@ impl<S: StateMachine> Node<S> {
             || snap.epoch < self.epoch
             || (self.out.contains(&self.i) && self.my_vote.is_some())
             || !self.install(snap, cx)
+            || self.my_vote.is_some() // the snapshot holds this node's vote for its epoch already
         {
             return;
         }
@@ -575,7 +682,11 @@ impl<S: StateMachine> Node<S> {
         self.vote((back, vec![]), cx);
     }
 
-    /// False, changing nothing, if the application can't restore the snapshot's state.
+    /// False, changing nothing, if the application can't restore the snapshot's state. Events
+    /// this node held that the snapshot lacks are offered again afterwards: it may have advertised
+    /// them already, and peers may have folded them since. That includes its own votes (peers
+    /// count them, and its next event must descend from them), but not its own writes: those are
+    /// past its cut, void, and gone once it is back.
     fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
         let mine = self.ledger.folded > snap.folded; // this node has folded further: keep its checkpoint
         if !mine {
@@ -584,11 +695,14 @@ impl<S: StateMachine> Node<S> {
                 return false;
             }
             self.ledger.folded = snap.folded;
+            self.fseq = snap.fseq;
         }
         cx.stats.inc("installs", 1);
         if mine {
             cx.stats.inc("kept_checkpoint", 1);
         }
+        let mut held: Vec<CausalEvent> = self.store.drain().map(|(_, (_, e))| e).chain(self.pending.drain().map(|(_, e)| e)).collect();
+        held.sort_by(|a, b| (a.height, a.author, &a.id).cmp(&(b.height, b.author, &b.id)));
         self.n = snap.peers.len();
         self.peers = snap.peers;
         self.epoch = snap.epoch;
@@ -621,10 +735,27 @@ impl<S: StateMachine> Node<S> {
         self.waiting.clear();
         self.requested.clear();
         self.known = vec![HashSet::new(); self.n];
-        self.my_vote = None;
-        self.my_add.clear();
+        let own = self.votes.get(&self.epoch).and_then(|vs| vs.get(&self.i)).map(vote_change);
+        (self.my_vote, self.my_add) = own.map_or((None, vec![]), |(out, add)| (Some(out), add));
         self.pinned.clear();
         self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
+        (self.defer, self.reask) = (0, false);
+        for ev in held {
+            if (ev.author == self.i && ev.payload["op"] != "evict")
+                || self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
+                continue;
+            }
+            cx.stats.inc("kept_events", 1);
+            let missing = self.missing(&ev);
+            if missing.is_empty() {
+                self.deliver(ev, cx);
+            } else {
+                for p in missing {
+                    self.waiting.entry(p).or_default().push(ev.id.clone());
+                }
+                self.pending.insert(ev.id.clone(), ev);
+            }
+        }
         true
     }
 
@@ -790,6 +921,11 @@ impl<S: StateMachine> Node<S> {
             if ev.payload["op"] == "evict" {
                 let k = ev.payload["epoch"].as_u64().unwrap_or(0);
                 self.votes.entry(k).or_default().insert(ev.author, ev.clone());
+                if ev.author == self.i && k == self.epoch {
+                    // also when replayed: a restarted node never votes twice
+                    let (out, add) = vote_change(&ev);
+                    (self.my_vote, self.my_add) = (Some(out), add);
+                }
                 for g in self.void.get_mut(&ev.author).into_iter().flatten() {
                     if g.1.is_none() && k > g.2 {
                         g.1 = Some(ev.seq); // its first vote after eviction: back in
@@ -830,23 +966,39 @@ impl<S: StateMachine> Node<S> {
         out.retain(|j| !self.pinned.contains(j));
         let pending: Vec<BTreeMap<usize, u64>> =
             self.votes.get(&self.epoch).map(|vs| vs.values().map(vote_out).collect()).unwrap_or_default();
+        let mut passed = vec![]; // gone entries skipped on the way: they leave once every member knows
         for (h, author, eid) in self.ledger.sorted_live() {
             let seq = self.store[&eid].1.seq;
             if self.gone(author, seq) {
-                self.ledger.drop(&eid);
-            } else if !is_stable(&eid, &self.known, self.i, &out)
-                // a pending vote that hasn't seen this event may still make it void
-                || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s))
-            {
-                break;
-            } else {
-                self.ledger.fold(&eid);
-                cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
+                passed.push((author, seq, eid));
+                continue;
             }
+            // a pending vote that hasn't seen this event may still make it void
+            if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
+                break;
+            }
+            self.ledger.fold(&eid);
+            let f = self.fseq.entry(author).or_default();
+            *f = (*f).max(seq); // each of an author's events descends from the last
+            cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
             for k in &mut self.known {
                 k.remove(&eid);
             }
             self.store.remove(&eid);
+        }
+        let votes: HashSet<(usize, u64)> =
+            self.store.values().filter(|(_, e)| e.payload["op"] == "evict").map(|(_, e)| (e.author, e.seq)).collect();
+        for (author, seq, eid) in passed {
+            let gaps = self.void.get(&author).into_iter().flatten();
+            let hi = gaps.filter_map(|&(lo, hi, _)| hi.filter(|&h| lo < seq && seq < h)).next();
+            // the vote that brought its author back is folded: every member holds it
+            if hi.is_some_and(|h| !votes.contains(&(author, h))) {
+                self.ledger.drop(&eid);
+                for k in &mut self.known {
+                    k.remove(&eid);
+                }
+                self.store.remove(&eid);
+            }
         }
         let mut ids: Vec<String> = self.pending.keys().cloned().collect();
         ids.sort();

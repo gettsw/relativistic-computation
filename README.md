@@ -214,9 +214,11 @@ other computer had received it yet.
   `--join` (see the quick start); the others vote it in, one per round, without restarting.
   A computer that leaves for good stays on everyone's list as voted out: the vote needs a
   majority of the current members, not of everyone ever listed, so it doesn't block later
-  changes, but nothing removes the entry. If two members disagree about a change in the same
-  round (one votes to add a computer while another votes to remove a silent one), that round
-  stalls and no further membership change happens. Writes and final answers keep working.
+  changes, but nothing removes the entry. If members vote for different changes in the same
+  round (one to add a computer while another removes a silent one), the round is abandoned once
+  no change can win it, and they vote again, removals first. One case still hangs: a computer
+  dies after every other member has voted for a change that also needs its vote (it may have
+  decided that change before dying). Membership changes then stop; writes keep working.
 - **Computers prove membership with a shared key, but traffic is not encrypted.** Every message
   between computers carries an HMAC-SHA256 tag made with the cluster key (`--key-file`), and
   anything without a valid tag is dropped, so only computers holding the key can join or talk to
