@@ -1163,11 +1163,13 @@ mod tests {
             net: Box::new(Drop),
             stats: Stats::default(),
             hook: Box::new(|_, _| {}),
+            notice: Box::new(|_| {}),
             n: 2,
             fetch_after: 1.0,
             rtx: 1.0,
             hb: 50.0,
             t_evict: None,
+            t_retire: None,
         };
         let mut nd = Node::new(0, vec!["0".into(), "1".into()], BankLedger::default());
         let op = json!({"op": "deposit", "acct": "a", "amt": 1});
