@@ -202,7 +202,7 @@ Every 30 seconds it also saves a full checkpoint and starts the log fresh.
 A write can only be lost if its computer crashes within about 50 ms of accepting it **and** no
 other computer had received it yet.
 
-## Current limitations (v0.1)
+## Current limitations
 
 - **Final answers need every computer, unless you pass `--evict MS`.** Without it, if one
   computer is switched off, events stop becoming final and memory use grows until it comes back.
@@ -340,6 +340,18 @@ interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 | [`rfsa-daemon/`](rfsa-daemon) | The Rust daemon, its tests and benchmarks |
 | [`rfsa-client/`](rfsa-client) | The Python client (no dependencies) |
 | [`rfsa_sim/`](rfsa_sim) | The Python research simulator. The daemon is checked against it byte for byte |
+
+## Work in progress
+
+These branches are pushed but not yet merged into `main`:
+
+| Branch | What it adds |
+|---|---|
+| [`claude/calm-sharding-proof`](https://github.com/gettsw/relativistic-computation/tree/claude/calm-sharding-proof) | Lean proofs of ordering, the protocol, CALM and causal sharding; a Rust proof test; CALM and sharding experiments; a paper draft |
+| [`claude/v0-3-multi-agent-scaling-67805d`](https://github.com/gettsw/relativistic-computation/tree/claude/v0-3-multi-agent-scaling-67805d) | Multi-region scaling benchmark (`rfsa_sim/benchmarks/regions.py`) and its results |
+| [`claude/relativistic-raft-dashboard-5bfc6f`](https://github.com/gettsw/relativistic-computation/tree/claude/relativistic-raft-dashboard-5bfc6f) | A simulator dashboard (`rfsa_sim/dashboard.py`) |
+| [`claude/item4-soak`](https://github.com/gettsw/relativistic-computation/tree/claude/item4-soak) | Long-running soak test harness (`tests/soak.py`) that keeps node data from its first failures |
+| [`claude/vigilant-morse-0f92ca`](https://github.com/gettsw/relativistic-computation/tree/claude/vigilant-morse-0f92ca) | `--max-unstable N`: refuse client writes while N events aren't final; edge-case tests |
 
 ## Checking it yourself
 
