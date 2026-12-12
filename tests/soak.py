@@ -44,6 +44,7 @@ import os
 import random
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -201,7 +202,6 @@ class Soak:
         self.rng = random.Random(a.seed)
         self.writes = {}       # id -> [host, t, amount on d (0: not a d effect), stage]
         self.lost_at_crash = 0
-        self.stuck = 0         # checks that didn't settle; the first few save the nodes' data
         self.applied_d = 0     # deposits / xshard credits into d that took effect, as final
         self.in_doubt = []     # amounts of d-affecting ops sent whose reply never came: may have taken effect
         self.low = {}          # host -> highest d checkpoint seen (it must never go down)
@@ -220,6 +220,21 @@ class Soak:
     def fail(self, what):
         self.failures.append(what)
         self.log(event="FAIL", what=what)
+        if len(self.failures) <= 3:  # keep the nodes' state for a post-mortem: a replace wipes it later
+            self.keep(f"fail{len(self.failures)}")
+
+    def keep(self, tag):
+        """Copy each node's data dir (and, local, its daemon's stderr) next to the output file.
+        shortcut: copied while the cluster runs, so a file may be mid-write; pause the nodes first if that bites."""
+        to = os.path.abspath(f"{self.out.name}.{tag}")
+        for h in self.hosts:
+            try:
+                h.sh(f"mkdir -p {shlex.quote(to)} && cp -r {shlex.quote(h.data)} {shlex.quote(f'{to}/{h.k}')}")
+            except subprocess.TimeoutExpired:
+                pass
+            if not h.ssh:
+                h.log.flush()
+                shutil.copy(h.log.name, os.path.join(to, f"host{h.k}.log"))
 
     # --- cluster
     def peers(self, shard=0):
@@ -291,7 +306,8 @@ class Soak:
                         continue
                     d = s["checkpoint"].get("d", 0)
                     if d < self.low.get(h.k, 0):
-                        self.fail(f"{h.addr}: checkpoint of d went back from {self.low[h.k]} to {d}")
+                        view = {k: s.get(k) for k in ("id", "epoch", "out", "peers", "delivered")}  # stale reply, or a real regression?
+                        self.fail(f"{h.addr}: checkpoint of d went back from {self.low[h.k]} to {d}: {json.dumps(view)}")
                     self.low[h.k] = max(self.low.get(h.k, 0), d)
             await self.resolve(limit=500)
 
@@ -374,14 +390,6 @@ class Soak:
                          for s in states_all]
                 self.fail(f"after {label}: not settled in {calm:.0f} s (outboxes={outboxes}, "
                           f"pending={pending}): {json.dumps(views)}")
-                self.stuck += 1
-                if self.stuck <= 3:  # keep the nodes' state for a post-mortem: a replace wipes it later
-                    to = os.path.abspath(f"{self.out.name}.stuck{self.stuck}")
-                    for h in self.hosts:
-                        try:
-                            h.sh(f"mkdir -p {shlex.quote(to)} && cp -r {shlex.quote(h.data)} {shlex.quote(f'{to}/{h.k}')}")
-                        except subprocess.TimeoutExpired:
-                            pass
                 return
         d = sum(json.loads(cps[0]).get("d", 0) for cps in shard_cps)
         gap, in_doubt = d - self.applied_d, len(self.in_doubt)
