@@ -59,16 +59,20 @@ pub fn quorum(n: usize) -> usize {
 const DEFER: u32 = 3;
 /// Of t_evict: a member this long silent may be dying, so changes that need it wait.
 const QUIET: f64 = 0.25;
+/// A retired node's void gap ends here: it never comes back under its id.
+const RETIRED: u64 = 1 << 53;
 
 /// Upper bound on node ids, so a peer's id can't make this node grow a table without limit.
 pub const MAX_NODES: usize = 1 << 16;
 
 /// A peer's membership vote: {"op": "evict", "epoch": k, "out": [[node, seq], ...]} plus, to admit
-/// nodes, "add": [address, ...].
+/// nodes, "add": [address, ...], and to retire out nodes, "retire": [node, ...].
 pub fn valid_vote(p: &Value) -> bool {
-    let pair = |x: &Value| x[0].as_u64().is_some_and(|j| j < MAX_NODES as u64) && x[1].is_u64();
+    let id = |j: &Value| j.as_u64().is_some_and(|j| j < MAX_NODES as u64);
+    let pair = |x: &Value| id(&x[0]) && x[1].is_u64();
     let add = p.get("add").is_none_or(|a| a.as_array().is_some_and(|a| a.iter().all(Value::is_string)));
-    p["op"] == "evict" && p["epoch"].is_u64() && p["out"].as_array().is_some_and(|o| o.iter().all(pair)) && add
+    let retire = p.get("retire").is_none_or(|r| r.as_array().is_some_and(|r| r.iter().all(id)));
+    p["op"] == "evict" && p["epoch"].is_u64() && p["out"].as_array().is_some_and(|o| o.iter().all(pair)) && add && retire
 }
 
 /// A vote's out-set, each evicted node with the highest seq the voter had from it.
@@ -77,12 +81,17 @@ fn vote_out(ev: &CausalEvent) -> BTreeMap<usize, u64> {
     pairs.filter_map(|x| Some((x[0].as_u64()? as usize, x[1].as_u64()?))).collect()
 }
 
-/// What a vote proposes: the next out-set and the addresses to admit.
-type Change = (BTreeSet<usize>, Vec<String>);
+/// What a vote proposes: the next out-set, the addresses to admit, the out nodes to retire.
+type Change = (BTreeSet<usize>, Vec<String>, BTreeSet<usize>);
 
 fn vote_change(ev: &CausalEvent) -> Change {
     let add = ev.payload["add"].as_array().into_iter().flatten();
-    (vote_out(ev).into_keys().collect(), add.filter_map(|a| Some(a.as_str()?.to_string())).collect())
+    let retire = ev.payload["retire"].as_array().into_iter().flatten();
+    (
+        vote_out(ev).into_keys().collect(),
+        add.filter_map(|a| Some(a.as_str()?.to_string())).collect(),
+        retire.filter_map(|j| Some(j.as_u64()? as usize)).collect(),
+    )
 }
 
 impl Msg {
@@ -153,6 +162,7 @@ pub struct Ctx {
     pub rtx: f64,
     pub hb: f64,
     pub t_evict: Option<f64>, // None: never evict
+    pub t_retire: Option<f64>, // retire a node out this long (None: never)
 }
 
 impl Ctx {
@@ -233,9 +243,9 @@ pub struct Node<S: StateMachine> {
     #[serde(default)]
     votes: BTreeMap<u64, BTreeMap<usize, CausalEvent>>, // epoch -> voter -> vote event
     #[serde(default)]
-    my_vote: Option<BTreeSet<usize>>, // out-set this node voted for in the current epoch
-    #[serde(default)]
-    my_add: Vec<String>, // and the addresses it voted to admit
+    my_vote: Option<Change>, // what this node voted for in the current epoch
+    #[serde(skip)] // sim time restarts with the process
+    outed: BTreeMap<usize, f64>, // out node -> when this node saw it voted out
     #[serde(default)]
     pinned: BTreeSet<usize>, // evicted peers sent a snapshot: hold their events until they're back
     #[serde(skip)]
@@ -277,7 +287,7 @@ impl<S: StateMachine> Node<S> {
             out: BTreeSet::new(),
             votes: BTreeMap::new(),
             my_vote: None,
-            my_add: Vec::new(),
+            outed: BTreeMap::new(),
             pinned: BTreeSet::new(),
             served: BTreeMap::new(),
             void: BTreeMap::new(),
@@ -300,7 +310,10 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn send(&self, j: usize, msg: Msg, size: usize, cx: &mut Ctx) {
-        cx.send(self.id(), &self.addr, &self.peers[j], msg, size);
+        if !self.peers[j].is_empty() {
+            // "": retired
+            cx.send(self.id(), &self.addr, &self.peers[j], msg, size);
+        }
     }
 
     fn members(&self) -> Vec<usize> {
@@ -385,7 +398,7 @@ impl<S: StateMachine> Node<S> {
             self.reask = false;
             if self.out.contains(&self.i) && self.my_vote.is_none() {
                 let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
-                self.vote((back, vec![]), cx);
+                self.vote((back, vec![], BTreeSet::new()), cx);
             }
         }
         let tips = self.tips.clone();
@@ -422,28 +435,46 @@ impl<S: StateMachine> Node<S> {
         out.extend(self.silent(1.0, cx));
         let mem = self.members();
         if out != self.out && self.defer == 0 && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len()) {
-            return self.vote((out, vec![]), cx);
+            return self.vote((out, vec![], BTreeSet::new()), cx);
+        }
+        if let Some(t_retire) = cx.t_retire.filter(|_| self.defer == 0 && !self.others_voted()) {
+            let t = cx.sim.t;
+            let old = self.retirable().into_iter().filter(|j| t - self.outed.get(j).copied().unwrap_or(t) > t_retire);
+            let old: BTreeSet<usize> = old.collect();
+            if !old.is_empty() {
+                return self.vote((self.out.clone(), vec![], old), cx);
+            }
         }
         // an open vote would evict a member this node still hears: vote for no change, so the
         // epoch can end (else that vote holds back the folding of the member's events for good)
         let quiet = self.silent(QUIET, cx);
         let hears = |j: &usize| mem.contains(j) && !quiet.contains(j);
         if self.votes.get(&self.epoch).is_some_and(|vs| vs.values().any(|ev| vote_out(ev).keys().any(hears))) {
-            self.vote((self.out.clone(), vec![]), cx);
+            self.vote((self.out.clone(), vec![], BTreeSet::new()), cx);
         }
+    }
+
+    /// Out nodes not retired and not asking back in.
+    fn retirable(&self) -> BTreeSet<usize> {
+        let open = |j: &usize| self.void.get(j).is_some_and(|gs| gs.iter().any(|g| g.1.is_none()));
+        self.out.iter().copied().filter(|j| !self.peers[*j].is_empty() && open(j)).collect()
     }
 
     fn heard(&self, j: usize) -> f64 {
         self.heard.get(&j).copied().unwrap_or(0.0)
     }
 
-    fn vote(&mut self, (out, add): Change, cx: &mut Ctx) {
+    fn vote(&mut self, change: Change, cx: &mut Ctx) {
+        let (out, add, retire) = &change;
         let pairs: Vec<Value> = out.iter().map(|&j| json!([j, self.top.get(&j).copied().unwrap_or(0)])).collect();
         let mut payload = json!({"op": "evict", "epoch": self.epoch, "out": pairs});
         if !add.is_empty() {
             payload["add"] = json!(add);
         }
-        (self.my_vote, self.my_add) = (Some(out), add);
+        if !retire.is_empty() {
+            payload["retire"] = json!(retire);
+        }
+        self.my_vote = Some(change);
         self.emit(payload, cx);
     }
 
@@ -467,17 +498,20 @@ impl<S: StateMachine> Node<S> {
                 continue;
             }
             // second: a peer asking back in or the sponsor's admission, unless a member they need
-            // has gone quiet (its vote may never come); or an eviction this node agrees with
+            // has gone quiet (its vote may never come); an eviction this node agrees with; a
+            // retirement
             let mut evict = self.out.clone();
             evict.extend(self.silent(1.0, cx));
             let quiet = !self.silent(QUIET, cx).is_empty();
+            let retirable = self.retirable();
             let back = keys.iter().find(|(v, k)| {
                 let mut rest = self.out.clone();
                 rest.remove(v);
-                (self.out.contains(v) && k.0 == rest && k.1.is_empty()
-                    || mem.contains(v) && !k.1.is_empty() && k.0 == self.out)
+                let plain = k.1.is_empty() && k.2.is_empty();
+                (self.out.contains(v) && k.0 == rest && plain || mem.contains(v) && !k.1.is_empty() && k.0 == self.out && k.2.is_empty())
                     && !quiet
-                    || mem.contains(v) && k.1.is_empty() && self.out.is_subset(&k.0) && self.out != k.0 && k.0.is_subset(&evict)
+                    || mem.contains(v) && plain && self.out.is_subset(&k.0) && self.out != k.0 && k.0.is_subset(&evict)
+                    || mem.contains(v) && k.0 == self.out && k.1.is_empty() && !k.2.is_empty() && k.2.is_subset(&retirable)
             });
             if let Some((_, k)) = back.filter(|_| self.my_vote.is_none() && !self.out.contains(&self.i)) {
                 self.vote(k.clone(), cx);
@@ -500,32 +534,30 @@ impl<S: StateMachine> Node<S> {
     fn die(&mut self, keys: &BTreeMap<usize, Change>, mem: &[usize], cx: &mut Ctx) {
         cx.stats.inc("dead_epochs", 1);
         let lead = keys.iter().find(|(v, _)| mem.contains(v)).map(|(_, k)| k.clone());
-        let mine = self.my_vote.clone().map(|out| (out, self.my_add.clone()));
+        let mine = self.my_vote.take();
         let mut rest = self.out.clone();
         rest.remove(&self.i);
-        let back = (rest.clone(), vec![]);
+        let back = (rest, vec![], BTreeSet::new());
         let askers: Vec<usize> = (keys.iter())
             .filter(|(v, k)| {
                 let mut rest = self.out.clone();
                 rest.remove(v);
-                self.out.contains(v) && k.0 == rest && k.1.is_empty()
+                self.out.contains(v) && *k == &(rest, vec![], BTreeSet::new())
             })
             .map(|(&v, _)| v)
             .collect(); // ascending: keys is a BTreeMap
         self.votes.remove(&self.epoch);
         self.epoch += 1;
-        self.my_vote = None;
-        self.my_add.clear();
         self.defer = if mine.is_some() && mine != lead { DEFER } else { 0 };
-        if self.out.contains(&self.i) && mine == Some(back) {
+        if self.out.contains(&self.i) && mine.as_ref() == Some(&back) {
             match askers.iter().position(|&v| v == self.i).unwrap_or(0) {
-                0 => self.vote((rest, vec![]), cx),
+                0 => self.vote(back, cx),
                 place => (self.defer, self.reask) = (DEFER * place as u32, true),
             }
         }
     }
 
-    fn decide(&mut self, (out, add): Change, vs: &BTreeMap<usize, CausalEvent>, t: f64) {
+    fn decide(&mut self, (out, add, retire): Change, vs: &BTreeMap<usize, CausalEvent>, t: f64) {
         let stay: Vec<usize> = self.members().into_iter().filter(|v| !out.contains(v)).collect();
         for &j in out.difference(&self.out) {
             // only what every voter had seen from j still counts
@@ -544,6 +576,15 @@ impl<S: StateMachine> Node<S> {
             for eid in ids {
                 self.ledger.void(&eid);
             }
+            self.outed.insert(j, t);
+        }
+        for j in retire {
+            // its gap closes for good: all it wrote past the cut is gone
+            for g in self.void.entry(j).or_default().iter_mut().filter(|g| g.1.is_none()) {
+                g.1 = Some(RETIRED);
+            }
+            self.peers[j] = String::new();
+            self.outed.remove(&j);
         }
         for a in add {
             // the same order everywhere, so the same id everywhere
@@ -558,8 +599,8 @@ impl<S: StateMachine> Node<S> {
         self.out = out;
         self.epoch += 1;
         self.my_vote = None;
-        self.my_add.clear();
         self.pinned.clear();
+        self.outed.retain(|j, _| self.out.contains(j));
     }
 
     /// A node asking to join (or a new member still waiting for its snapshot).
@@ -581,7 +622,7 @@ impl<S: StateMachine> Node<S> {
         } else if self.my_vote.is_none() && self.defer == 0 && !self.others_voted() && self.silent(QUIET, cx).is_empty() {
             // otherwise busy with another change this epoch, or a member is quiet (evictions first:
             // admitting needs every member's vote): the newcomer asks again
-            self.vote((self.out.clone(), vec![addr]), cx);
+            self.vote((self.out.clone(), vec![addr], BTreeSet::new()), cx);
         }
     }
 
@@ -679,7 +720,7 @@ impl<S: StateMachine> Node<S> {
             return;
         }
         let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
-        self.vote((back, vec![]), cx);
+        self.vote((back, vec![], BTreeSet::new()), cx);
     }
 
     /// False, changing nothing, if the application can't restore the snapshot's state. Events
@@ -735,11 +776,11 @@ impl<S: StateMachine> Node<S> {
         self.waiting.clear();
         self.requested.clear();
         self.known = vec![HashSet::new(); self.n];
-        let own = self.votes.get(&self.epoch).and_then(|vs| vs.get(&self.i)).map(vote_change);
-        (self.my_vote, self.my_add) = own.map_or((None, vec![]), |(out, add)| (Some(out), add));
+        self.my_vote = self.votes.get(&self.epoch).and_then(|vs| vs.get(&self.i)).map(vote_change);
         self.pinned.clear();
         self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
         (self.defer, self.reask) = (0, false);
+        self.outed = self.out.iter().map(|&j| (j, cx.sim.t)).collect();
         for ev in held {
             if (ev.author == self.i && ev.payload["op"] != "evict")
                 || self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
@@ -769,7 +810,8 @@ impl<S: StateMachine> Node<S> {
             }
             return;
         }
-        let Some(src) = src.filter(|&s| s < self.n) else {
+        // a stranger, or retired
+        let Some(src) = src.filter(|&s| s < self.n && !self.peers[s].is_empty()) else {
             if let Msg::Hello(addr) = msg {
                 self.on_hello(addr, cx);
             }
@@ -923,8 +965,7 @@ impl<S: StateMachine> Node<S> {
                 self.votes.entry(k).or_default().insert(ev.author, ev.clone());
                 if ev.author == self.i && k == self.epoch {
                     // also when replayed: a restarted node never votes twice
-                    let (out, add) = vote_change(&ev);
-                    (self.my_vote, self.my_add) = (Some(out), add);
+                    self.my_vote = Some(vote_change(&ev));
                 }
                 for g in self.void.get_mut(&ev.author).into_iter().flatten() {
                     if g.1.is_none() && k > g.2 {
@@ -961,7 +1002,7 @@ impl<S: StateMachine> Node<S> {
         }
         let mut out = match &self.my_vote {
             None => self.out.clone(),
-            Some(v) => self.out.intersection(v).copied().collect(),
+            Some(v) => self.out.intersection(&v.0).copied().collect(),
         };
         out.retain(|j| !self.pinned.contains(j));
         let pending: Vec<BTreeMap<usize, u64>> =
@@ -986,13 +1027,15 @@ impl<S: StateMachine> Node<S> {
             }
             self.store.remove(&eid);
         }
-        let votes: HashSet<(usize, u64)> =
-            self.store.values().filter(|(_, e)| e.payload["op"] == "evict").map(|(_, e)| (e.author, e.seq)).collect();
+        let votes: Vec<&CausalEvent> = self.store.values().map(|(_, e)| e).filter(|e| e.payload["op"] == "evict").collect();
+        let back: HashSet<(usize, u64)> = votes.iter().map(|e| (e.author, e.seq)).collect();
+        let retiring: HashSet<usize> = votes.iter().flat_map(|e| vote_change(e).2).collect();
         for (author, seq, eid) in passed {
             let gaps = self.void.get(&author).into_iter().flatten();
             let hi = gaps.filter_map(|&(lo, hi, _)| hi.filter(|&h| lo < seq && seq < h)).next();
-            // the vote that brought its author back is folded: every member holds it
-            if hi.is_some_and(|h| !votes.contains(&(author, h))) {
+            // the vote that brought its author back (or retired it) is folded: every member holds it
+            let known = |h: u64| if h == RETIRED { !retiring.contains(&author) } else { !back.contains(&(author, h)) };
+            if hi.is_some_and(known) {
                 self.ledger.drop(&eid);
                 for k in &mut self.known {
                     k.remove(&eid);

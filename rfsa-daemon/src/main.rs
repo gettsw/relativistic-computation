@@ -2,7 +2,7 @@
 //!
 //!   rfsa-daemon --id 0 --peers 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 --data ./n0
 //!               --key-file cluster.key [--app bank] --accounts a=100,b=100 [--hb 50] [--rtx 200] [--fetch-after 10]
-//!               [--socket PATH] [--checkpoint 30000] [--evict MS]
+//!               [--socket PATH] [--checkpoint 30000] [--evict MS] [--retire MS]
 //!   rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data ./n3 --key-file cluster.key ...
 //!
 //! --key-file holds the cluster's shared secret (at least 16 bytes; surrounding whitespace is
@@ -16,7 +16,10 @@
 //! grows, and is kept in state.json: restart a joined node with the same --listen and --data.
 //! --evict: vote out peers silent that long, so the rest keep finalizing (off by default; see
 //! core/node.py). An evicted node's writes from then on are dropped; it rejoins from a snapshot,
-//! refusing writes until readmitted. With --evict or --join a node also listens for TCP on its peer
+//! refusing writes until readmitted. --retire: with --evict, retire a node voted out that long ago:
+//! its leftover writes are dropped everywhere, nothing is sent to it, and it can come back only
+//! with --join, as a new node (off by default).
+//! With --evict or --join a node also listens for TCP on its peer
 //! address: a snapshot too big for one datagram arrives that way (see net.rs).
 //! --socket defaults to <data>/rfsa.sock (Unix) or \\.\pipe\rfsa-<udp port> (Windows).
 //! Ingress is one JSON command per line, on stdin (replies on stdout) or on the socket:
@@ -58,7 +61,7 @@ use tokio::sync::{broadcast, mpsc};
 
 const USAGE: &str = "usage: rfsa-daemon (--id N --peers ADDR,ADDR,... | --listen ADDR --join ADDR) --data DIR \
                      --key-file PATH ([--app bank] --accounts NAME=AMT,... | --app kv) [--hb MS] [--rtx MS] [--fetch-after MS] \
-                     [--socket PATH] [--checkpoint MS] [--evict MS]";
+                     [--socket PATH] [--checkpoint MS] [--evict MS] [--retire MS]";
 
 enum App {
     Bank(Balances),
@@ -78,6 +81,7 @@ struct Config {
     fetch_after: f64,
     checkpoint: f64,
     evict: Option<f64>,
+    retire: Option<f64>,
 }
 
 fn parse_args() -> Result<(Config, App), String> {
@@ -146,7 +150,11 @@ fn parse_args() -> Result<(Config, App), String> {
         fetch_after: ms("fetch-after", 10.0)?,
         checkpoint,
         evict: m.get("evict").map(|v| v.parse().map_err(|_| "bad --evict")).transpose()?,
+        retire: m.get("retire").map(|v| v.parse().map_err(|_| "bad --retire")).transpose()?,
     };
+    if cfg.retire.is_some() && cfg.evict.is_none() {
+        return Err("--retire needs --evict".into());
+    }
     Ok((cfg, app))
 }
 
@@ -227,6 +235,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
         rtx: cfg.rtx,
         hb: cfg.hb,
         t_evict: cfg.evict,
+        t_retire: cfg.retire,
     };
     let (log, replay) = wal::EventLog::open(&cfg.data.join("events.log"))?;
     if !replay.is_empty() {

@@ -16,6 +16,7 @@ Driver semantics (what a port needs besides the three core modules):
            matches a drop rule [kind, src, dst, nth] (the nth such message on that link, from 0)
   writes   [t, node, payload]: node emits payload at time t
   t_evict  optional, passed to Cluster (eviction off when absent)
+  t_retire optional, passed to Cluster (retirement off when absent)
   spares   optional: that many extra nodes (indices n, n+1, ...) start outside the cluster and ask
            node 0 to join; their timers follow the same rule as members'. Delay matrices cover them
   join_at  optional: for each spare, when its timers start (so when it first asks)
@@ -98,6 +99,15 @@ SCENARIOS = {
         drops=[], cut=[100, 3000, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300,
         writes=[[20, 0, _w("deposit", 10)], [150, 1, _w("withdraw_if", 50)], [160, 2, _w("deposit", 5)],
                 [1000, 3, _w("withdraw_if", 40)], [1010, 1, _w("deposit", 7)]]),
+    # node 2's first write reaches no one, its second reaches both peers, then node 2 is gone for good.
+    # Its peers hold the second pending and fetch the first, which exists nowhere. Voted out, then
+    # retired 400 ms later: both writes are gone, the pending one is dropped, fetches stop, and
+    # nothing is sent to node 2 any more. Without t_retire the fetches never stop
+    "retire": dict(
+        n=3, accounts={"acct": 100}, delay=_delay(3, 5, 7), drops=[["event", 2, 0, 0], ["event", 2, 1, 0]],
+        cut=[80, 3000, [2]], hb=50, rtx=200, fetch_after=10, until=1500, t_evict=300, t_retire=400,
+        writes=[[20, 0, _w("deposit", 10)], [60, 2, _w("withdraw", 5)], [70, 2, _w("deposit", 7)],
+                [500, 1, _w("withdraw_if", 30)], [1200, 0, _w("deposit", 1)]]),
     # nodes 3 and 4 are cut off together and voted out, then both ask back in at once. 3 is near 0 and 1,
     # 4 near 2, so members split between the two votes and the epoch dies; then node 3 asks again first
     "two-rejoin": dict(
@@ -157,7 +167,7 @@ def run(sc):
         order[i].append(ev.id)
 
     cl = Cluster(n, sim, ScriptNet(sim, sc, log), BankLedger(sc["accounts"]), sc["fetch_after"], sc["rtx"], hook,
-                 sc.get("t_evict"), sc.get("spares", 0))
+                 sc.get("t_evict"), sc.get("spares", 0), sc.get("t_retire"))
     starts = list(range(n)) + sc.get("join_at", list(range(n, total)))
     cl.start(sc["hb"], [(t, 25 + t) for t in starts])
     for t, i, payload in sc["writes"]:
