@@ -157,6 +157,7 @@ pub struct Ctx {
     pub net: Box<dyn Net>,
     pub stats: Stats,
     pub hook: Box<dyn FnMut(usize, &CausalEvent)>, // (node index, event) on every delivery
+    pub notice: Box<dyn FnMut(Value)>, // {"final": id, "applied"} on folding, {"changed": id, "applied"}
     pub n: usize,
     pub fetch_after: f64,
     pub rtx: f64,
@@ -258,6 +259,8 @@ pub struct Node<S: StateMachine> {
     reask: bool, // evicted, asking back in: ask again once defer runs out
     #[serde(default)]
     fseq: BTreeMap<usize, u64>, // author -> highest seq folded here
+    #[serde(skip)]
+    tentative: HashMap<String, bool>, // each unstable operation's outcome at the last compaction
 }
 
 impl<S: StateMachine> Node<S> {
@@ -294,6 +297,7 @@ impl<S: StateMachine> Node<S> {
             defer: 0,
             reask: false,
             fseq: BTreeMap::new(),
+            tentative: HashMap::new(),
         }
     }
 
@@ -782,8 +786,11 @@ impl<S: StateMachine> Node<S> {
         (self.defer, self.reask) = (0, false);
         self.outed = self.out.iter().map(|&j| (j, cx.sim.t)).collect();
         for ev in held {
-            if (ev.author == self.i && ev.payload["op"] != "evict")
-                || self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
+            if self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
+                continue;
+            }
+            if ev.author == self.i && ev.payload["op"] != "evict" {
+                self.ledger.remember(ev.id, None); // past its cut: its client hears "voided"
                 continue;
             }
             cx.stats.inc("kept_events", 1);
@@ -1021,6 +1028,8 @@ impl<S: StateMachine> Node<S> {
             self.ledger.fold(&eid);
             let f = self.fseq.entry(author).or_default();
             *f = (*f).max(seq); // each of an author's events descends from the last
+            let applied = self.ledger.final_outcome(&eid).flatten();
+            (cx.notice)(json!({"final": eid, "applied": applied}));
             cx.stats.fold_lag_h.push(self.max_h - h); // how far behind the frontier
             for k in &mut self.known {
                 k.remove(&eid);
@@ -1060,10 +1069,38 @@ impl<S: StateMachine> Node<S> {
                 self.deliver(ev, cx);
             }
         }
+        self.announce_changes(cx);
     }
 
     /// The tentative state: the checkpoint plus every unstable operation, in canonical order.
     pub fn state(&self) -> S {
         self.ledger.state()
+    }
+
+    /// What became of event `id` here: {"stage": "tentative" | "final" | "voided" | "unknown",
+    /// "applied": whether the operation took effect (null for a vote)}.
+    pub fn status(&self, id: &str) -> Value {
+        if let Some((_, ev)) = self.store.get(id) {
+            if self.is_void(ev) {
+                return json!({"stage": "voided", "applied": false});
+            }
+            return json!({"stage": "tentative", "applied": self.ledger.outcomes().get(id)});
+        }
+        match self.ledger.final_outcome(id) {
+            Some(None) => json!({"stage": "voided", "applied": false}), // or a vote
+            Some(Some(applied)) => json!({"stage": "final", "applied": applied}),
+            None => json!({"stage": "unknown"}),
+        }
+    }
+
+    /// Announce each unstable operation whose outcome changed since the last compaction.
+    fn announce_changes(&mut self, cx: &mut Ctx) {
+        let now = self.ledger.outcomes();
+        for (id, &applied) in &now {
+            if self.tentative.get(id).is_some_and(|&before| before != applied) {
+                (cx.notice)(json!({"changed": id, "applied": applied}));
+            }
+        }
+        self.tentative = now;
     }
 }

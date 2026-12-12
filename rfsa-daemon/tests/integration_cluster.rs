@@ -111,9 +111,8 @@ fn offline_node_is_evicted_and_rejoins() {
     ds[0].block(&[2]);
     ds[1].block(&[2]);
     ds[2].block(&[0, 1]);
-    for _ in 0..10 {
-        ds[2].write("withdraw", "a", 50); // never counts: node 2 is evicted before anyone sees it
-    }
+    let cut_off: Vec<String> = (0..10).map(|_| ds[2].write("withdraw", "a", 50)).collect(); // never counts:
+    // node 2 is evicted before anyone sees these
     for _ in 0..2500 {
         ds[0].write("deposit", "a", 2);
         ds[1].write("withdraw_if", "b", 3); // 33 fit
@@ -138,6 +137,7 @@ fn offline_node_is_evicted_and_rejoins() {
     until(&mut ds, &|s| s.iter().all(|x| x["epoch"] == 2 && x["out"] == json!([]) && x["state"] == s[0]["state"]));
     let s2 = ds[2].state();
     assert_eq!(s2["state"], json!({"a": 5100, "b": 1}));
+    assert_eq!(ds[2].status(&cut_off[0]), json!({"stage": "voided", "applied": false})); // its client hears so
     assert!(s2["delivered"].as_u64().unwrap() >= 5000);
     ds[2].write("deposit", "b", 1); // readmitted: its writes count again
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == json!({"a": 5100, "b": 2})));
@@ -184,6 +184,37 @@ fn new_node_joins_a_running_cluster() {
     ds[3].write("withdraw", "a", 100);
     let done = json!({"a": 3000, "b": 106});
     until(&mut ds, &|s| s.iter().all(|x| x["checkpoint"] == done) && s[3]["id"] == 3);
+}
+
+/// A tentative answer can change, and `status` says so: both sides of a split take the same funds
+/// with withdraw_if, both are told "applied", and after the heal exactly one of them is final.
+#[test]
+fn status_shows_a_tentative_answer_reversed_after_a_heal() {
+    let (peers, dirs) = setup("status", 3);
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
+    ds[0].block(&[2]);
+    ds[1].block(&[2]);
+    ds[2].block(&[0, 1]);
+    let w0 = ds[0].write("withdraw_if", "a", 80);
+    let w2 = ds[2].write("withdraw_if", "a", 80);
+    let tentative = json!({"stage": "tentative", "applied": true});
+    assert_eq!((ds[0].status(&w0), ds[2].status(&w2)), (tentative.clone(), tentative));
+    for d in &mut ds {
+        d.block(&[]);
+    }
+    converge(&mut ds, 2, Duration::from_secs(2));
+    let t0 = Instant::now();
+    let finals = loop {
+        let f: Vec<Value> = [&w0, &w2].iter().map(|w| ds[1].status(w)).collect();
+        if f.iter().all(|s| s["stage"] == "final") {
+            break f;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "not final: {f:?}");
+        sleep(Duration::from_millis(5));
+    };
+    let applied: Vec<bool> = finals.iter().map(|s| s["applied"].as_bool().unwrap()).collect();
+    assert_eq!(applied.iter().filter(|&&a| a).count(), 1, "{finals:?}"); // one was reversed
+    assert_eq!(ds[1].state()["checkpoint"], json!({"a": 20, "b": 100}));
 }
 
 /// A node dies for good: with --evict and --retire the other two vote it out, then retire it (its

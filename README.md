@@ -100,7 +100,16 @@ balance never went negative.
 Look at what B told its client in the first step: "yes". After the swap, that withdrawal turned out
 to have no effect. **A quick "yes" means "recorded", not "final".** An answer becomes final once the
 event is filed away (step 5), and the daemon reports both: `state` (everything seen so far) and
-`checkpoint` (final).
+`checkpoint` (final). For one write, `status(id)` says whether it took effect so far, and
+`await final(id)` waits until that answer can't change (usually about one note-trade later). Act
+on the quick answer only if you can undo it; wait for `final` before anything you can't, like
+money leaving the system:
+
+```python
+eid = await node0.write("withdraw_if", "alice", 80)
+if await node0.final(eid):     # False if another computer's withdrawal got there first
+    pay_out(80)                # raises rfsa_client.Voided if the write was cancelled by an eviction
+```
 
 This isn't a bug that better engineering could remove. When an operation depends on the current
 state, like "withdraw only if the money is there", a system can give either an instant answer or a
@@ -301,9 +310,10 @@ rfsa-daemon --listen 127.0.0.1:7003 --join 127.0.0.1:7000 --data node3 --key-fil
 The others vote it in as computer 3 and send it a copy of their state; it refuses writes until
 then (about one heartbeat). It remembers this in `node3`, so restart it with the same command.
 
-`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`. The client also has
-`state()`, `block(peers)` (pretends the network to those computers is cut, handy for experiments),
-and `updates()`, a live feed of new events. Stop a daemon with Ctrl-C; it saves first and picks up
+`write(op, acct, amt)` takes `deposit`, `withdraw` or `withdraw_if`, and returns the write's id.
+The client also has `status(id)` and `final(id)` (see [The catch](#the-catch)), `state()`,
+`block(peers)` (pretends the network to those computers is cut, handy for experiments), and
+`updates()`, a live feed of new events, final outcomes and changed tentative outcomes. Stop a daemon with Ctrl-C; it saves first and picks up
 where it left off next time. Run `rfsa-daemon` with no arguments to see every option.
 
 To run the key-value register instead, start every computer with `--app kv` (and no `--accounts`),

@@ -28,7 +28,7 @@ in `contract_golden.json`, and the sizes include that work.
 | 8 | Seen-id set grows forever | **done**: references carry keys, no id set | M | yes: it fails a multi-day soak |
 | 2 | Membership rounds can stall | **mostly done**: dead epochs; a death mid-vote still hangs | M | yes |
 | 3 | Departed nodes never leave `peers` | **done**: `--retire MS` | S–M | yes |
-| 7 | Answers can change | **fix now** (client API), accept the behaviour | M | yes |
+| 7 | Answers can change | **done**: `status`, `final()`, feed notices | M | yes |
 | 1 | No encryption | **accept** on a trusted net, document it; native encryption later | S now | no |
 | 4 | Never run on real hardware | **fix now**: soak test, the milestone's exit gate | L | yes (it is the gate) |
 | 5 | Latency misses its target | **measure in the soak**, tune only if it misses there | S–M | no |
@@ -185,31 +185,33 @@ numbers.
 Left out: an operator `retire` command. The timer covers replacing a machine; add the command if an
 operator needs to retire a node sooner.
 
-## 7. Answers can change (accept the behaviour, fix the API)
+## 7. Answers can change (done: the behaviour stays, the API shows it)
 
-**Decision.** About 0.9% of tentative `withdraw_if` outcomes reverse after a split heals. That is
-the design's trade, not a bug (README, "The catch"). What is missing is a way for an application to
-**see** it. Today a write returns only `{"id": ...}`, and the client offers no way to ask what
-became of that id.
+About 0.9% of tentative `withdraw_if` outcomes reverse after a split heals. That's the design's
+trade. What was missing is a way for an application to see it.
 
-**Approach.**
-- **Daemon:** a `status` command, `{"cmd":"status","id":...}`, returns
-  `{"stage": "tentative" | "final" | "voided" | "unknown", "applied": true|false}`. `applied` is
-  whether the application's `apply` succeeded in the canonical replay. The final outcome is recorded
-  when the event folds and kept for the same window as item 8's ids. After that, `unknown` with a
-  hint that the id is older than the window.
-- **Subscribe feed:** emits `{"changed": id, "applied": ...}` when a tentative outcome flips, and
-  `{"final": id, "applied": ...}` when it folds.
-- **Client:** `write()` returns a handle with `.tentative` (the immediate answer) and
-  `await handle.final()`. `final()` resolves once the write folds and raises `Voided` if an eviction
-  voided it.
-- **Guidance in the README:** acknowledge a user-visible action on `tentative` only if it can be
-  undone; wait for `final()` for anything irreversible (money leaving the system). On 3–7 nodes in a
-  calm network, `final` arrives in about one heartbeat round plus the network round trip, so roughly
-  50–100 ms; the soak test measures it.
+**What it adds:**
+- **Daemon `status`:** `{"cmd":"status","id":...}` returns `{"stage": "tentative" | "final" |
+  "voided" | "unknown", "applied": bool}`. Final outcomes are recorded as events fold, for the last
+  10,000. Older ids answer `unknown`.
+- **Subscribe feed:** adds `{"final": id, "applied"}` as each event folds, and `{"changed": id,
+  "applied"}` when a tentative outcome flips (checked at each compaction).
+- **Client:** `status(id)`, and `await final(id)`, which returns `applied` once the write is final,
+  raises `Voided` if an eviction cancelled it, and times out if a member is unreachable. `write()`
+  still returns the id.
+- **Applications:** `apply` returning `Err` now also means "had no effect" in `applied`. The bank's
+  failed `withdraw_if` and the register's losing `cas` return `Err`; state is unchanged either way.
+- **Docs:** the README's "The catch" shows the pattern: act on `final()` for anything you can't
+  undo.
 
-**Done when:** client tests cover `final()` for an applied write, a write whose outcome reverses
-across a partition, and a voided write; the bank example in the README uses `final()`.
+**Checks:**
+- `status_shows_a_tentative_answer_reversed_after_a_heal`: both sides of a split are told
+  "applied", and after the heal exactly one is final.
+- The eviction test now checks that a cut-off node's writes say `voided` after it rejoins.
+- `test_client.py` covers `final()` for an applied write, a rejected one and an unknown id.
+
+Left out: a write reply carrying the tentative outcome. Computing it means replaying the unstable
+ops on every write; `status` does that only when asked.
 
 ## 1. No encryption (accept on a trusted network)
 
@@ -321,7 +323,7 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 - [x] 8: no seen-id set; `settle` scenario
 - [x] 2: dead epochs; `stall-revote` scenario (a death mid-vote still hangs: quorum protocol, later)
 - [x] 3: retire departed nodes (`--retire`); `retire` scenario
-- [ ] 7: `status`, change and final events, client `final()`
+- [x] 7: `status`, change and final events, client `final()`
 - [ ] 1: README "Deploying" section (WireGuard, what HMAC covers)
 - [ ] 4: soak harness; two clean 72-hour runs; RESULTS.md section 15
 - [ ] 5: real-hardware latency recorded; tuned only if p99 at 5% loss is over 700 ms

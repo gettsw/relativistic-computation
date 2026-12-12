@@ -78,6 +78,7 @@ fn run(sc: &Value) -> Value {
             ev2.borrow_mut().insert(ev.id.clone(), ev.clone());
             ord2.borrow_mut()[i].push(ev.id.clone());
         }),
+        notice: Box::new(|_| {}),
         n,
         fetch_after: f("fetch_after"),
         rtx: f("rtx"),
