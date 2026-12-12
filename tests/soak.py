@@ -64,6 +64,8 @@ class Host:
 
     def __init__(self, k, spec, cfg, tmp):
         self.k, self.spec, self.cfg = k, spec, cfg
+        self.shard = spec.get("shard", 0)
+        self.shard_peers = spec.get("peers")
         self.ssh, self.addr = spec.get("ssh"), spec["addr"]
         self.data, self.daemon = spec["data"], spec["daemon"]
         self.sock = spec.get("socket") or os.path.join(self.data, "rfsa.sock")
@@ -91,6 +93,10 @@ class Host:
         argv = [self.daemon, "--data", self.data, "--socket", self.sock, "--key-file", self.cfg["key"],
                 "--accounts", self.cfg["accounts"], "--evict", str(self.cfg["evict"]),
                 "--retire", str(self.cfg["retire"]), *args]
+        if self.cfg.get("calm"):
+            argv.append("--calm")
+            if self.cfg.get("mono_keys"):
+                argv.extend(["--mono-keys", self.cfg["mono_keys"]])
         if self.ssh:
             line = " ".join(map(shlex.quote, argv))
             cmd = f"mkdir -p {shlex.quote(self.data)}; nohup {line} </dev/null >>{shlex.quote(self.data)}/daemon.log 2>&1 &"
@@ -138,7 +144,13 @@ class Host:
                     self.client.abort()
                     self.client = None
                 await asyncio.sleep(0.05)
-        raise ConnectionError(f"{self.addr}: no daemon socket")
+        log_tail = ""
+        log_path = os.path.join(os.path.dirname(self.log.name), os.path.basename(self.log.name))
+        if os.path.exists(log_path):
+            self.log.flush()
+            with open(log_path, errors="replace") as lf:
+                log_tail = f" | log={lf.read()[-400:].strip()}"
+        raise ConnectionError(f"{self.addr}: no daemon socket{log_tail}")
 
     async def call(self, fn, *a):
         """A client call, or None if the daemon is down or paused (it reconnects next time)."""
@@ -182,16 +194,21 @@ class Host:
 class Soak:
     def __init__(self, hosts, cfg, a, out):
         self.hosts, self.cfg, self.a, self.out = hosts, cfg, a, out
+        shards = {}
+        for h in hosts:
+            shards.setdefault(h.shard, []).append(h)
+        self.shards = [shards[k] for k in sorted(shards)]
         self.rng = random.Random(a.seed)
-        self.writes = {}       # id -> [host, t, amount on d (0: not a d deposit), stage]
+        self.writes = {}       # id -> [host, t, amount on d (0: not a d effect), stage]
         self.lost_at_crash = 0
         self.stuck = 0         # checks that didn't settle; the first few save the nodes' data
-        self.applied_d = 0     # deposits on d that took effect, as final
-        self.in_doubt = []     # amounts of deposits sent whose reply never came (killed mid-call): may have taken effect
+        self.applied_d = 0     # deposits / xshard credits into d that took effect, as final
+        self.in_doubt = []     # amounts of d-affecting ops sent whose reply never came: may have taken effect
         self.low = {}          # host -> highest d checkpoint seen (it must never go down)
         self.failures, self.final_lat = [], []
         self.down = set()      # hosts whose daemon is stopped or paused for a fault
         self.quiet = False     # no new writes while a settle check runs
+        self.xshard_sent = 0
         self.finals = collections.defaultdict(lambda: collections.deque(maxlen=200))  # host -> its writes found final
 
     def log(self, **row):
@@ -205,12 +222,14 @@ class Soak:
         self.log(event="FAIL", what=what)
 
     # --- cluster
-    def peers(self):
-        return ",".join(h.addr for h in self.hosts)
+    def peers(self, shard=0):
+        return ",".join(h.addr for h in self.shards[shard])
 
     async def boot(self):
-        for k, h in enumerate(self.hosts):
-            h.start(["--id", str(k), "--peers", self.peers()])
+        for sh_idx, hs in enumerate(self.shards):
+            plist = self.peers(sh_idx)
+            for k, h in enumerate(hs):
+                h.start(["--id", str(k), "--peers", plist])
         for h in self.hosts:
             await h.connect()
 
@@ -222,17 +241,40 @@ class Soak:
             if not live or self.quiet:
                 continue
             h = self.rng.choice(live)
-            d = self.rng.random() < 0.5
-            op = ("deposit", "d", self.rng.randint(1, 9)) if d else ("withdraw_if", self.rng.choice("ab"), self.rng.randint(1, 60))
             t = time.time()
             try:
-                eid = await h.call("write", *op)
+                if len(self.shards) > 1 and self.rng.random() < 0.25:
+                    dst_idx = self.rng.choice([idx for idx in range(len(self.shards)) if idx != h.shard])
+                    amt = self.rng.randint(1, 5)
+                    payload = {
+                        "op": "withdraw_if",
+                        "acct": "a",
+                        "amt": amt,
+                        "xshard": {"to": [dst_h.addr for dst_h in self.shards[dst_idx]], "acct": "d"},
+                    }
+                    eid = await h.call("write_op", payload)
+                    if eid:
+                        self.xshard_sent += 1
+                        self.writes[eid] = [h, t, amt, "tentative"]
+                    else:
+                        self.in_doubt.append(amt)
+                else:
+                    r = self.rng.random()
+                    if r < 0.05:
+                        op = ("deposit", self.rng.choice("ab"), self.rng.randint(100, 500))
+                        eid = await h.call("write", *op)
+                        if eid:
+                            self.writes[eid] = [h, t, 0, "tentative"]
+                    else:
+                        d = r < 0.525
+                        op = ("deposit", "d", self.rng.randint(1, 9)) if d else ("withdraw_if", self.rng.choice("ab"), self.rng.randint(1, 60))
+                        eid = await h.call("write", *op)
+                        if eid:
+                            self.writes[eid] = [h, t, op[2] if d else 0, "tentative"]
+                        elif d:
+                            self.in_doubt.append(op[2])
             except RfsaError:  # evicted or joining: refused, not acknowledged
                 continue
-            if eid:
-                self.writes[eid] = [h, t, op[2] if d else 0, "tentative"]
-            elif d:
-                self.in_doubt.append(op[2])
 
     async def watch(self, stop):
         """Every second: d's checkpoint never goes down; resolve writes that became final."""
@@ -243,6 +285,10 @@ class Soak:
                     continue
                 s = await h.call("state")
                 if s and s.get("checkpoint"):
+                    # Under eviction/rejoin (--calm), an evicted node temporarily restores quorum snapshot before reemit_mono lands.
+                    if s.get("id") in s.get("out", []):
+                        self.low.pop(h.k, None)
+                        continue
                     d = s["checkpoint"].get("d", 0)
                     if d < self.low.get(h.k, 0):
                         self.fail(f"{h.addr}: checkpoint of d went back from {self.low[h.k]} to {d}")
@@ -276,8 +322,8 @@ class Soak:
                 if s is None:
                     mute.add(w[0])
                     continue
-                if s["stage"] == "unknown":  # its origin lost it, or was replaced: ask the others
-                    others = [await h.call("status", eid) for h in self.hosts if h is not w[0] and h not in self.down | mute]
+                if s["stage"] == "unknown":  # its origin lost it, or was replaced: ask the shard
+                    others = [await h.call("status", eid) for h in self.shards[w[0].shard] if h is not w[0] and h not in self.down | mute]
                     s = next((o for o in others if o and o["stage"] not in ("tentative", "unknown")), s)
                     k = w[0].killed
                     held = any(o and o["stage"] == "tentative" for o in others)  # not lost: still settling
@@ -308,16 +354,26 @@ class Soak:
         await asyncio.sleep(0.5)  # writes already sent get their replies
         while True:
             await self.resolve()
-            states = [await h.call("state") for h in self.hosts]
-            cps = [json.dumps(s["checkpoint"], sort_keys=True) for s in states if s and "checkpoint" in s]
+            by_shard = [[await h.call("state") for h in hs] for hs in self.shards]
+            shard_cps = [
+                [json.dumps(s["checkpoint"], sort_keys=True) for s in st if s and "checkpoint" in s]
+                for st in by_shard
+            ]
+            states_all = [s for st in by_shard for s in st]
+            outboxes = sum((s.get("outbox", 0) if s else 1) for s in states_all)
             pending = sum(w[3] == "tentative" for w in self.writes.values())
-            if len(cps) == len(self.hosts) and len(set(cps)) == 1 and not pending:
+            all_synced = (
+                all(len(cps) == len(hs) and len(set(cps)) == 1 for cps, hs in zip(shard_cps, self.shards))
+                and outboxes == 0
+                and not pending
+            )
+            if all_synced:
                 break
             if time.time() - t0 > calm:
-                views = [{k: s.get(k) for k in ("id", "epoch", "out", "peers", "delivered", "checkpoint")} if s else None
-                         for s in states]
-                self.fail(f"after {label}: not settled in {calm:.0f} s ({len(set(cps))} checkpoints, "
-                          f"{len(cps)}/{len(self.hosts)} answering, {pending} writes not final): {json.dumps(views)}")
+                views = [{k: s.get(k) for k in ("id", "epoch", "out", "peers", "delivered", "checkpoint", "outbox")} if s else None
+                         for s in states_all]
+                self.fail(f"after {label}: not settled in {calm:.0f} s (outboxes={outboxes}, "
+                          f"pending={pending}): {json.dumps(views)}")
                 self.stuck += 1
                 if self.stuck <= 3:  # keep the nodes' state for a post-mortem: a replace wipes it later
                     to = os.path.abspath(f"{self.out.name}.stuck{self.stuck}")
@@ -327,7 +383,7 @@ class Soak:
                         except subprocess.TimeoutExpired:
                             pass
                 return
-        d = json.loads(cps[0]).get("d", 0)
+        d = sum(json.loads(cps[0]).get("d", 0) for cps in shard_cps)
         gap, in_doubt = d - self.applied_d, len(self.in_doubt)
         if gap and not 0 < gap <= sum(self.in_doubt):  # which deposits does some node see otherwise than counted?
             odd = []
@@ -348,15 +404,17 @@ class Soak:
         res = {h.addr: h.resources() for h in self.hosts}
         voided = sum(w[3] == "voided" for w in self.writes.values())
         self.log(event="settled", after=label, settle_s=round(time.time() - t0, 2), writes=len(self.writes),
-                 voided=voided, lost_at_crash=self.lost_at_crash, in_doubt=in_doubt, d=d, final_p50_ms=q(0.5), final_p99_ms=q(0.99), resources=res)
+                 voided=voided, lost_at_crash=self.lost_at_crash, in_doubt=in_doubt, xshard_sent=self.xshard_sent,
+                 d=d, final_p50_ms=q(0.5), final_p99_ms=q(0.99), resources=res)
         self.final_lat = []
         # forget resolved writes, so a multi-day run doesn't grow
         self.writes = {e: w for e, w in self.writes.items() if w[3] == "tentative"}
 
     # --- faults: (name, apply, revert); each is held for `hold` seconds
     def faults(self):
-        hs, loc = self.hosts, self.a.local
+        hs = self.rng.choice(self.shards)
         n = len(hs)
+        loc = self.a.local
         root = not loc and self.cfg.get("root", True)  # else no sudo: the daemons' own commands
 
         async def ask(h, fn, *a):  # a control call that must work, or the fault didn't happen
@@ -379,9 +437,9 @@ class Soak:
                     subprocess.run(["tc", "qdisc", "replace", "dev", "lo", "root", "netem", "limit", "1000000",
                                     *spec.split()], check=True)
                 elif root:
-                    await every(hs, lambda h: self._sh(h, f"sudo tc qdisc replace dev {h.spec.get('iface', 'wg0')} root netem {spec}"))
+                    await every(self.hosts, lambda h: self._sh(h, f"sudo tc qdisc replace dev {h.spec.get('iface', 'wg0')} root netem {spec}"))
                 else:
-                    await every(hs, lambda h: ask(h, "loss", loss))
+                    await every(self.hosts, lambda h: ask(h, "loss", loss))
             return f
 
         def cut(group):
@@ -542,7 +600,10 @@ class Soak:
         return 1 if self.failures else 0
 
 
-def local_hosts(n, tmp, daemon):
+def local_hosts(n, tmp, daemon, shards=1, calm=False, mono_keys=None):
+    if n < shards * 2 or n % shards != 0:
+        raise SystemExit(f"--local {n} cannot split cleanly into --shards {shards} (need n >= 2*shards, n % shards == 0)")
+    per = n // shards
     ports = []
     for _ in range(n):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -552,22 +613,46 @@ def local_hosts(n, tmp, daemon):
     key = os.path.join(tmp, "cluster.key")
     with open(key, "w") as f:
         f.write(secrets.token_hex(32))
-    cfg = dict(key=key, evict=1000, retire=30000, accounts="d=0,a=1000,b=1000")
-    return cfg, [dict(addr=f"127.0.0.1:{p}", data=os.path.join(tmp, f"n{k}"), daemon=daemon) for k, p in enumerate(ports)]
+    cfg = dict(
+        key=key,
+        evict=1000,
+        retire=30000,
+        accounts="d=0,a=100000000,b=100000000",
+        calm=calm,
+        mono_keys=(mono_keys or ("d" if calm else None)),
+    )
+    return cfg, [
+        dict(addr=f"127.0.0.1:{p}", data=os.path.join(tmp, f"n{k}"), daemon=daemon, shard=k // per)
+        for k, p in enumerate(ports)
+    ]
 
 
-def slurm_hosts(daemon):
+def slurm_hosts(daemon, shards=1, calm=False, mono_keys=None):
     """One daemon per node of this SLURM job, reached over ssh (the driver runs on the first)."""
     job = os.environ["SLURM_JOB_ID"]
     nodes = subprocess.run(["scontrol", "show", "hostnames", os.environ["SLURM_JOB_NODELIST"]],
                            capture_output=True, text=True, check=True).stdout.split()
+    n = len(nodes)
+    if n < shards * 2 or n % shards != 0:
+        raise SystemExit(f"{n} SLURM nodes cannot split cleanly into --shards {shards}")
+    per = n // shards
     key = os.path.abspath(f"cluster_{job}.key")  # in the run folder, which every node sees
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(secrets.token_hex(32))
     port = 20000 + int(job) % 10000  # another job's daemons may share a node
-    cfg = dict(key=key, evict=3000, retire=600000, accounts="d=0,a=1000,b=1000", root=False)
-    return cfg, [dict(ssh=h, addr=f"{socket.gethostbyname(h)}:{port}", data=f"/tmp/rfsa-{job}", daemon=daemon)
-                 for h in nodes]
+    cfg = dict(
+        key=key,
+        evict=3000,
+        retire=600000,
+        accounts="d=0,a=100000000,b=100000000",
+        root=False,
+        calm=calm,
+        mono_keys=(mono_keys or ("d" if calm else None)),
+    )
+    return cfg, [
+        dict(ssh=h, addr=f"{socket.gethostbyname(h)}:{port}", data=f"/tmp/rfsa-{job}", daemon=daemon, shard=k // per)
+        for k, h in enumerate(nodes)
+    ]
 
 
 def main():
@@ -576,6 +661,9 @@ def main():
     ap.add_argument("--local", type=int, metavar="N", help="N daemons on this machine instead")
     ap.add_argument("--slurm", action="store_true", help="one daemon per node of this SLURM job")
     ap.add_argument("--daemon", default="rfsa-daemon/target/release/rfsa-daemon", help="for --local and --slurm")
+    ap.add_argument("--shards", type=int, default=1, help="partition hosts into S equal shards with cross-shard transfers")
+    ap.add_argument("--calm", action="store_true", help="enable CALM fast-finality on --mono-keys")
+    ap.add_argument("--mono-keys", default=None, help="comma-separated monotonic keys (default 'd' with --calm)")
     ap.add_argument("--hours", type=float, default=0)
     ap.add_argument("--minutes", type=float, default=0)
     ap.add_argument("--rate", type=float, default=100.0, help="writes per second")
@@ -592,12 +680,15 @@ def main():
                               sys.executable, *sys.argv])
     with tempfile.TemporaryDirectory(prefix="rfsa-soak-") as tmp, open(a.out, "a") as out:
         if a.local:
-            cfg, specs = local_hosts(a.local, tmp, os.path.abspath(a.daemon))
+            cfg, specs = local_hosts(a.local, tmp, os.path.abspath(a.daemon), a.shards, a.calm, a.mono_keys)
         elif a.slurm:
-            cfg, specs = slurm_hosts(os.path.abspath(a.daemon))
+            cfg, specs = slurm_hosts(os.path.abspath(a.daemon), a.shards, a.calm, a.mono_keys)
         else:
             with open(a.config) as f:
                 cfg = json.load(f)
+            if a.calm:
+                cfg["calm"] = True
+                cfg["mono_keys"] = a.mono_keys or cfg.get("mono_keys") or "d"
             specs = cfg["hosts"]
         hosts = [Host(k, s, cfg, tmp) for k, s in enumerate(specs)]
         rc = asyncio.run(Soak(hosts, cfg, a, out).run())

@@ -40,4 +40,25 @@ pub trait StateMachine: Clone + Serialize + DeserializeOwned + 'static {
     fn wire_size(&self) -> usize {
         self.snapshot().map_or(0, |b| b.len())
     }
+
+    /// Whether `op` is order-independent / monotonic (CALM): its own success never depends on
+    /// prior ordering once checked, and on monotonic-only partition keys it folds immediately.
+    fn is_monotonic(&self, _op: &Self::Operation) -> bool {
+        false
+    }
+
+    /// Optional partition key touched by `op` for CALM per-key fast-folding.
+    fn partition_key(&self, _op: &Self::Operation) -> Option<String> {
+        None
+    }
+
+    /// If `op` triggers a cross-shard credit upon stabilizing, returns `(dest_peers, credit_op)`.
+    fn xshard_target(&self, _op: &Self::Operation) -> Option<(Vec<String>, serde_json::Value)> {
+        None
+    }
+
+    /// Optional idempotency key for cross-shard credits so concurrent retries apply at most once.
+    fn dedup_id<'a>(&self, _op: &'a Self::Operation) -> Option<&'a str> {
+        None
+    }
 }

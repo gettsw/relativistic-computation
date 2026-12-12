@@ -11,6 +11,24 @@ use super::prune::is_stable;
 use crate::scheduler::Sim;
 use crate::sm::StateMachine;
 
+const XSHARD_KEEP: u64 = 128;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub to: Vec<String>,
+    pub payload: Value,
+    #[serde(default)]
+    pub tries: usize,
+    #[serde(default)]
+    pub xseq: u64,
+    #[serde(skip, default = "never_synced")]
+    pub last_try: f64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Msg {
     Event(CausalEvent),
@@ -21,6 +39,18 @@ pub enum Msg {
     SyncReply(Vec<CausalEvent>),
     Snapshot(Box<Snapshot>),
     Hello(String), // a node asking to join, by address (or a new member waiting for its snapshot)
+    XShardCredit {
+        tx_id: String,
+        from: String,
+        payload: Value,
+        #[serde(default)]
+        src_shard: String,
+        #[serde(default)]
+        xseq: u64,
+        #[serde(default)]
+        settled: u64,
+    },
+    XShardAck(String),
 }
 
 /// A frontier entry: (id, author, seq, height), on the wire as [id, author, seq, height].
@@ -49,6 +79,24 @@ pub struct Snapshot {
     pub tips: Vec<Tip>,
     pub max_h: u64,
     pub top: BTreeMap<usize, u64>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub calm_folded: HashSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen_tx: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub acked_xshard: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cluster_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_xseq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xshard_tx_seq: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub acked_base: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen_tx_seq: BTreeMap<String, (String, u64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xshard_floor: BTreeMap<String, u64>,
 }
 
 pub fn quorum(n: usize) -> usize {
@@ -105,6 +153,8 @@ impl Msg {
             Msg::SyncReply(_) => "sync_reply",
             Msg::Snapshot(_) => "snapshot",
             Msg::Hello(_) => "hello",
+            Msg::XShardCredit { .. } => "xshard_credit",
+            Msg::XShardAck(_) => "xshard_ack",
         }
     }
 }
@@ -198,7 +248,9 @@ impl<S: StateMachine> Cluster<S> {
 
     pub fn run(&mut self, until: f64) {
         while let Some(a) = self.cx.sim.next(until) {
-            self.nodes[a.node()].handle(a, &mut self.cx);
+            let n = a.node();
+            self.nodes[n].handle(a, &mut self.cx);
+            self.nodes[n].flush_pending(&mut self.cx);
         }
         self.cx.sim.t = until;
     }
@@ -261,11 +313,52 @@ pub struct Node<S: StateMachine> {
     fseq: BTreeMap<usize, u64>, // author -> highest seq folded here
     #[serde(skip)]
     tentative: HashMap<String, bool>, // each unstable operation's outcome at the last compaction
+    #[serde(default)]
+    pub calm: bool,
+    #[serde(default)]
+    pub mono_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub calm_folded: HashSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outbox: BTreeMap<String, OutboxItem>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen_xshard: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub acked_xshard: BTreeSet<String>,
+    #[serde(skip)]
+    pub new_xshard_acks: Vec<String>,
+    #[serde(skip)]
+    pub pending_xshard_ack_sends: Vec<(String, String)>,
+    #[serde(skip)]
+    pub pending_calm_notices: Vec<Value>,
+    #[serde(skip)]
+    pub needs_wal_sync: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cluster_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_xseq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xshard_tx_seq: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub acked_base: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reemit_mono: Vec<(String, Value)>,
+    #[serde(skip)]
+    epoch_vote_at: Option<f64>,
+    #[serde(skip)]
+    pub needs_checkpoint: bool,
+    #[serde(skip)]
+    pub can_evict: bool,
 }
 
 impl<S: StateMachine> Node<S> {
     pub fn new(i: usize, peers: Vec<String>, sm: S) -> Self {
         let n = peers.len();
+        let cluster_id = if peers.is_empty() {
+            String::new()
+        } else {
+            CausalEvent::new(0, 0, 0, vec![], Value::Array(peers.iter().cloned().map(Value::String).collect())).id
+        };
         Node {
             i,
             n,
@@ -298,7 +391,127 @@ impl<S: StateMachine> Node<S> {
             reask: false,
             fseq: BTreeMap::new(),
             tentative: HashMap::new(),
+            calm: false,
+            mono_keys: BTreeSet::new(),
+            calm_folded: HashSet::new(),
+            outbox: BTreeMap::new(),
+            seen_xshard: BTreeSet::new(),
+            acked_xshard: BTreeSet::new(),
+            new_xshard_acks: Vec::new(),
+            pending_xshard_ack_sends: Vec::new(),
+            pending_calm_notices: Vec::new(),
+            needs_wal_sync: false,
+            cluster_id,
+            next_xseq: 0,
+            xshard_tx_seq: BTreeMap::new(),
+            acked_base: 0,
+            reemit_mono: Vec::new(),
+            epoch_vote_at: None,
+            needs_checkpoint: false,
+            can_evict: false,
         }
+    }
+
+    pub fn ensure_cluster_id(&mut self) {
+        if self.cluster_id.is_empty() && !self.peers.is_empty() {
+            let v = Value::Array(self.peers.iter().cloned().map(Value::String).collect());
+            self.cluster_id = CausalEvent::new(0, 0, 0, vec![], v).id;
+        }
+    }
+
+    fn prune_acked_xshard(&mut self) {
+        let cont = self
+            .outbox
+            .values()
+            .filter(|item| item.xseq > 0)
+            .map(|item| item.xseq)
+            .min()
+            .map_or(self.next_xseq, |m| m.saturating_sub(1));
+        let safe_settled = cont.saturating_sub(XSHARD_KEEP);
+        if safe_settled <= self.acked_base {
+            return;
+        }
+        self.acked_base = safe_settled;
+        let old: Vec<String> = self
+            .xshard_tx_seq
+            .iter()
+            .filter_map(|(id, &q)| (q <= safe_settled).then(|| id.clone()))
+            .collect();
+        for id in old {
+            self.xshard_tx_seq.remove(&id);
+            self.acked_xshard.remove(&id);
+        }
+    }
+
+    pub fn flush_pending(&mut self, cx: &mut Ctx) {
+        for (to, tx_id) in self.pending_xshard_ack_sends.drain(..) {
+            cx.send(None, &self.addr, &to, Msg::XShardAck(tx_id.clone()), tx_id.len() + 8);
+        }
+        for notice in self.pending_calm_notices.drain(..) {
+            (cx.notice)(notice);
+        }
+    }
+
+    fn enqueue_xshard_on_fold(&mut self, ev: &CausalEvent, cx: &Ctx) {
+        if self.ledger.final_outcome(&ev.id).flatten() != Some(true) {
+            return;
+        }
+        if let Ok(op) = S::Operation::deserialize(&ev.payload) {
+            if let Some((to, mut payload)) = self.ledger.base.xshard_target(&op) {
+                let xseq = *self.xshard_tx_seq.entry(ev.id.clone()).or_insert_with(|| {
+                    self.next_xseq += 1;
+                    self.next_xseq
+                });
+                if self.out.contains(&self.i)
+                    || xseq <= self.acked_base
+                    || self.acked_xshard.contains(&ev.id)
+                {
+                    self.prune_acked_xshard();
+                    return;
+                }
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("tx_id".into(), Value::String(ev.id.clone()));
+                }
+                let last_try = if ev.author == self.i {
+                    never_synced()
+                } else {
+                    let rank = self
+                        .members()
+                        .into_iter()
+                        .filter(|&m| m != ev.author && m < self.i)
+                        .count();
+                    cx.sim.t + (rank as f64) * cx.rtx
+                };
+                self.outbox.entry(ev.id.clone()).or_insert(OutboxItem {
+                    to,
+                    payload,
+                    tries: 0,
+                    xseq,
+                    last_try,
+                });
+            }
+        }
+    }
+
+    pub fn replay_xshard_ack(&mut self, tx_id: &str) {
+        self.outbox.remove(tx_id);
+        self.acked_xshard.insert(tx_id.to_string());
+        self.prune_acked_xshard();
+    }
+
+    fn is_mono_key_op(&self, ev: &CausalEvent) -> bool {
+        if !self.calm || ev.payload["op"] == "evict" {
+            return false;
+        }
+        let Ok(op) = S::Operation::deserialize(&ev.payload) else {
+            return false;
+        };
+        self.ledger.base.is_monotonic(&op)
+            && self.ledger.base.partition_key(&op).is_some_and(|k| self.mono_keys.contains(&k))
+    }
+
+    fn is_calm_key_op(&self, ev: &CausalEvent) -> bool {
+        self.is_mono_key_op(ev)
     }
 
     /// A new node at `addr` that will ask `seed` to let it join.
@@ -369,7 +582,7 @@ impl<S: StateMachine> Node<S> {
         if ev.author == self.i {
             self.seq = self.seq.max(ev.seq);
         }
-        if !self.store.contains_key(&ev.id) && !self.settled(&ev.id, ev.r()) && self.missing(&ev).is_empty() {
+        if !self.store.contains_key(&ev.id) && !self.settled_event(&ev) && self.missing(&ev).is_empty() {
             self.deliver(ev, cx);
         }
     }
@@ -386,7 +599,9 @@ impl<S: StateMachine> Node<S> {
             if self.gone(author, seq) {
                 continue;
             }
+            let ev = self.store[&eid].1.clone();
             self.ledger.fold(&eid);
+            self.enqueue_xshard_on_fold(&ev, cx);
             let f = self.fseq.entry(author).or_default();
             *f = (*f).max(seq);
             for k in &mut self.known {
@@ -428,9 +643,47 @@ impl<S: StateMachine> Node<S> {
                 self.vote((back, vec![], BTreeSet::new()), cx);
             }
         }
+        if !self.out.contains(&self.i) && !self.reemit_mono.is_empty() {
+            let pending = std::mem::take(&mut self.reemit_mono);
+            for (orig_id, p) in pending {
+                if !self.store.contains_key(&orig_id) && !self.calm_folded.contains(&orig_id) {
+                    self.emit(p, cx);
+                    self.needs_wal_sync = true;
+                }
+            }
+            self.needs_checkpoint = true;
+        }
         let tips = self.tips.clone();
         for j in (0..self.n).filter(|&j| j != self.i) {
             self.send(j, Msg::Frontier(tips.clone()), (HASH + REF) * tips.len() + 8, cx);
+        }
+        let credits: Vec<(String, String, Value, u64)> = self
+            .outbox
+            .iter_mut()
+            .filter(|(_, item)| !item.to.is_empty() && cx.sim.t - item.last_try >= cx.rtx)
+            .map(|(tx_id, item)| {
+                let target = item.to[item.tries % item.to.len()].clone();
+                item.tries += 1;
+                item.last_try = cx.sim.t;
+                (tx_id.clone(), target, item.payload.clone(), item.xseq)
+            })
+            .collect();
+        for (tx_id, target, payload, xseq) in credits {
+            let size = tx_id.len() + payload.to_string().len() + 24;
+            cx.send(
+                None,
+                &self.addr,
+                &target,
+                Msg::XShardCredit {
+                    tx_id,
+                    from: self.addr.clone(),
+                    payload,
+                    src_shard: self.cluster_id.clone(),
+                    xseq,
+                    settled: self.acked_base,
+                },
+                size,
+            );
         }
         self.check_members(cx);
     }
@@ -453,10 +706,26 @@ impl<S: StateMachine> Node<S> {
     /// A quiet member is likely cut off too (two nodes lost at once): voting before it is silent
     /// long enough to go with the rest leaves a change that needs its vote, which never comes.
     fn check_members(&mut self, cx: &mut Ctx) {
-        if cx.t_evict.is_none() || self.my_vote.is_some() || self.out.contains(&self.i) {
+        let Some(t_evict) = cx.t_evict else { return };
+        if self.out.contains(&self.i) {
             return;
         }
         self.tally(cx);
+        if self.my_vote.is_some() {
+            if let Some(t0) = self.epoch_vote_at {
+                if cx.sim.t - t0 >= 2.5 * t_evict {
+                    let vs = self.votes.get(&self.epoch).cloned().unwrap_or_default();
+                    let mem = self.members();
+                    let silent = self.silent(1.0, cx);
+                    let stalled_nonvoter = mem.iter().any(|j| silent.contains(j) && !vs.contains_key(j));
+                    let remaining = mem.iter().filter(|j| !silent.contains(j)).count();
+                    if stalled_nonvoter && remaining >= quorum(mem.len()) {
+                        let keys: BTreeMap<usize, Change> = vs.iter().map(|(&v, ev)| (v, vote_change(ev))).collect();
+                        self.die(&keys, &mem, cx);
+                    }
+                }
+            }
+        }
         if self.my_vote.is_some() {
             return;
         }
@@ -581,6 +850,7 @@ impl<S: StateMachine> Node<S> {
             .collect(); // ascending: keys is a BTreeMap
         self.votes.remove(&self.epoch);
         self.epoch += 1;
+        self.epoch_vote_at = None;
         self.defer = if mine.is_some() && mine != lead { DEFER } else { 0 };
         if self.out.contains(&self.i) && mine.as_ref() == Some(&back) {
             match askers.iter().position(|&v| v == self.i).unwrap_or(0) {
@@ -601,8 +871,9 @@ impl<S: StateMachine> Node<S> {
             self.void.entry(j).or_default().push((cut, hi, self.epoch));
             let ids: Vec<String> = (self.ledger.live.iter())
                 .filter(|(eid, e)| {
-                    let seq = self.store[*eid].1.seq;
-                    e.1 == j && cut < seq && hi.is_none_or(|h| seq < h)
+                    let ev = &self.store[*eid].1;
+                    let seq = ev.seq;
+                    e.1 == j && cut < seq && hi.is_none_or(|h| seq < h) && !self.is_mono_key_op(ev)
                 })
                 .map(|(eid, _)| eid.clone())
                 .collect();
@@ -631,6 +902,7 @@ impl<S: StateMachine> Node<S> {
         self.votes.remove(&self.epoch);
         self.out = out;
         self.epoch += 1;
+        self.epoch_vote_at = None;
         self.my_vote = None;
         self.pinned.clear();
         self.outed.retain(|j, _| self.out.contains(j));
@@ -660,6 +932,9 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn is_void(&self, ev: &CausalEvent) -> bool {
+        if self.is_mono_key_op(ev) {
+            return false;
+        }
         let gaps = self.void.get(&ev.author).into_iter().flatten();
         gaps.into_iter().any(|&(lo, hi, _)| lo < ev.seq && hi.is_none_or(|h| ev.seq < h))
     }
@@ -675,6 +950,21 @@ impl<S: StateMachine> Node<S> {
     /// apply. An author's events fold in seq order, each descending from the one before.
     fn settled(&self, _eid: &str, (author, seq, _): Ref) -> bool {
         self.gone(author, seq) || self.fseq.get(&author).is_some_and(|&f| seq <= f)
+    }
+
+    fn retired(&self, author: usize, seq: u64) -> bool {
+        let gaps = self.void.get(&author).into_iter().flatten();
+        gaps.into_iter().any(|&(lo, hi, _)| lo < seq && hi == Some(RETIRED))
+    }
+
+    /// Under `--calm`, monotonic-key operations bypass eviction cuts once accepted so replicas
+    /// converge even across `(lo, hi)` gaps; non-monotonic ops follow `settled`.
+    fn settled_event(&self, ev: &CausalEvent) -> bool {
+        if self.is_mono_key_op(ev) {
+            self.fseq.get(&ev.author).is_some_and(|&f| ev.seq <= f)
+        } else {
+            self.settled(&ev.id, ev.r())
+        }
     }
 
     fn has(&self, eid: &str, r: Option<Ref>) -> bool {
@@ -713,6 +1003,7 @@ impl<S: StateMachine> Node<S> {
             self.pinned.insert(j);
         }
         cx.stats.inc("snapshots", 1);
+        self.ensure_cluster_id();
         let mut store: Vec<&(u64, CausalEvent)> = self.store.values().collect();
         store.sort_by_key(|(no, _)| *no);
         let snap = Snapshot {
@@ -728,6 +1019,15 @@ impl<S: StateMachine> Node<S> {
             tips: self.tips.clone(),
             max_h: self.max_h,
             top: self.top.clone(),
+            calm_folded: self.calm_folded.clone(),
+            seen_tx: self.ledger.seen_tx.clone(),
+            acked_xshard: self.acked_xshard.clone(),
+            cluster_id: self.cluster_id.clone(),
+            next_xseq: self.next_xseq,
+            xshard_tx_seq: self.xshard_tx_seq.clone(),
+            acked_base: self.acked_base,
+            seen_tx_seq: self.ledger.seen_tx_seq.clone(),
+            xshard_floor: self.ledger.xshard_floor.clone(),
         };
         let size = snap.store.iter().map(CausalEvent::size).sum::<usize>() + self.ledger.base.wire_size() + 8;
         self.send(j, Msg::Snapshot(Box::new(snap)), size, cx);
@@ -762,7 +1062,7 @@ impl<S: StateMachine> Node<S> {
     /// count them, and its next event must descend from them), but not its own writes: those are
     /// past its cut, void, and gone once it is back.
     fn install(&mut self, snap: Snapshot, cx: &mut Ctx) -> bool {
-        let mine = self.ledger.folded > snap.folded; // this node has folded further: keep its checkpoint
+        let mine = !self.calm && self.ledger.folded > snap.folded; // keep checkpoint in non-CALM only
         if !mine {
             if self.ledger.base.restore(&snap.base).is_err() {
                 cx.stats.inc("bad_snapshots", 1);
@@ -770,6 +1070,34 @@ impl<S: StateMachine> Node<S> {
             }
             self.ledger.folded = snap.folded;
             self.fseq = snap.fseq;
+            self.ledger.seen_tx = snap.seen_tx;
+            self.ledger.seen_tx_seq = snap.seen_tx_seq;
+            self.ledger.xshard_floor = snap.xshard_floor;
+        } else {
+            self.ledger.seen_tx.extend(snap.seen_tx);
+            for (k, v) in snap.seen_tx_seq {
+                self.ledger.seen_tx_seq.entry(k).or_insert(v);
+            }
+            for (s, q) in snap.xshard_floor {
+                let dropped = self.ledger.advance_xshard_floor(&s, q);
+                for id in dropped {
+                    self.seen_xshard.remove(&id);
+                }
+            }
+        }
+        if self.cluster_id.is_empty() && !snap.cluster_id.is_empty() {
+            self.cluster_id = snap.cluster_id;
+        }
+        self.next_xseq = self.next_xseq.max(snap.next_xseq);
+        for (k, v) in snap.xshard_tx_seq {
+            self.xshard_tx_seq.entry(k).or_insert(v);
+        }
+        self.acked_base = self.acked_base.max(snap.acked_base);
+        self.acked_xshard.extend(snap.acked_xshard);
+        self.prune_acked_xshard();
+        self.outbox.retain(|_, item| item.xseq == 0 || item.xseq > self.acked_base);
+        for tx_id in &self.acked_xshard {
+            self.outbox.remove(tx_id);
         }
         cx.stats.inc("installs", 1);
         if mine {
@@ -785,6 +1113,8 @@ impl<S: StateMachine> Node<S> {
         self.ledger.live.clear();
         self.store.clear();
         self.votes.clear();
+        self.calm_folded.clear();
+        self.seen_xshard = self.ledger.seen_tx.clone();
         self.stored = 0;
         for ev in snap.store {
             if ev.payload["op"] == "evict" {
@@ -794,9 +1124,18 @@ impl<S: StateMachine> Node<S> {
             if mine && Some((ev.height, ev.author, ev.id.clone())) <= self.ledger.folded {
                 continue; // in the checkpoint already, or a voided no-op
             }
-            self.ledger.add(&ev);
-            if self.is_void(&ev) {
-                self.ledger.void(&ev.id);
+            if !mine && snap.calm_folded.contains(&ev.id) {
+                self.calm_folded.insert(ev.id.clone());
+            } else {
+                self.ledger.add(&ev);
+            if let Ok(op) = S::Operation::deserialize(&ev.payload) {
+                if let Some(tx) = self.ledger.base.dedup_id(&op) {
+                    self.seen_xshard.insert(tx.to_string());
+                }
+            }
+                if self.is_void(&ev) {
+                    self.ledger.void(&ev.id);
+                }
             }
             self.stored += 1;
             self.store.insert(ev.id.clone(), (self.stored, ev));
@@ -810,16 +1149,24 @@ impl<S: StateMachine> Node<S> {
         self.requested.clear();
         self.known = vec![HashSet::new(); self.n];
         self.my_vote = self.votes.get(&self.epoch).and_then(|vs| vs.get(&self.i)).map(vote_change);
+        self.epoch_vote_at = self.my_vote.is_some().then_some(cx.sim.t);
         self.pinned.clear();
         self.heard = (0..self.n).map(|j| (j, cx.sim.t)).collect();
         (self.defer, self.reask) = (0, false);
         self.outed = self.out.iter().map(|&j| (j, cx.sim.t)).collect();
         for ev in held {
-            if self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled(&ev.id, ev.r()) {
+            if self.store.contains_key(&ev.id) || self.pending.contains_key(&ev.id) || self.settled_event(&ev) {
                 continue;
             }
             if ev.author == self.i && ev.payload["op"] != "evict" {
-                self.ledger.remember(ev.id, None); // past its cut: its client hears "voided"
+                if self.calm && self.is_mono_key_op(&ev) {
+                    if self.ledger.final_outcome(&ev.id).is_none() {
+                        self.ledger.remember(ev.id.clone(), Some(true));
+                    }
+                    self.reemit_mono.push((ev.id.clone(), ev.payload.clone()));
+                } else {
+                    self.ledger.remember(ev.id, None); // past its cut: its client hears "voided"
+                }
                 continue;
             }
             cx.stats.inc("kept_events", 1);
@@ -845,6 +1192,62 @@ impl<S: StateMachine> Node<S> {
                 self.on_snapshot(*snap, cx); // joining: wait for the snapshot
             }
             return;
+        }
+        match msg {
+            Msg::XShardCredit { tx_id, from, payload, src_shard, xseq, settled } => {
+                if self.out.contains(&self.i) {
+                    return;
+                }
+                let src_key = if src_shard.is_empty() { from.as_str() } else { src_shard.as_str() };
+                if settled > 0 {
+                    let dropped = self.ledger.advance_xshard_floor(src_key, settled);
+                    for id in dropped {
+                        self.seen_xshard.remove(&id);
+                    }
+                }
+                let floor = self.ledger.xshard_floor.get(src_key).copied().unwrap_or(0);
+                let stale = xseq > 0 && xseq <= floor;
+                if !stale {
+                    if xseq > 0 {
+                        self.ledger.seen_tx_seq.entry(tx_id.clone()).or_insert_with(|| (src_key.to_string(), xseq));
+                    }
+                    if self.seen_xshard.insert(tx_id.clone()) {
+                        if let Ok(op) = S::Operation::deserialize(&payload) {
+                            if self.ledger.base.check(&op).is_ok() {
+                                if let Ok(mut v) = serde_json::to_value(&op) {
+                                    if xseq > 0 {
+                                        if let Some(obj) = v.as_object_mut() {
+                                            obj.insert("_xsrc".into(), Value::String(src_key.to_string()));
+                                            obj.insert("_xseq".into(), Value::from(xseq));
+                                            if settled > 0 {
+                                                obj.insert("_xsettled".into(), Value::from(settled));
+                                            }
+                                        }
+                                    }
+                                    self.emit(v, cx);
+                                    self.needs_wal_sync = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.pending_xshard_ack_sends.push((from, tx_id));
+                return;
+            }
+            Msg::XShardAck(tx_id) => {
+                if self.acked_xshard.insert(tx_id.clone()) {
+                    self.outbox.remove(&tx_id);
+                    self.new_xshard_acks.push(tx_id.clone());
+                    self.prune_acked_xshard();
+                    if src.is_none() {
+                        for j in (0..self.n).filter(|&j| j != self.i) {
+                            self.send(j, Msg::XShardAck(tx_id.clone()), tx_id.len() + 8, cx);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         // a stranger, or retired
         let Some(src) = src.filter(|&s| s < self.n && !self.peers[s].is_empty()) else {
@@ -872,6 +1275,7 @@ impl<S: StateMachine> Node<S> {
             }
             Msg::Snapshot(snap) => self.on_snapshot(*snap, cx),
             Msg::Hello(addr) => self.on_hello(addr, cx),
+            Msg::XShardCredit { .. } | Msg::XShardAck(_) => {}
         }
     }
 
@@ -883,7 +1287,7 @@ impl<S: StateMachine> Node<S> {
         if let Some(a) = self.requested.remove(&ev.id) {
             cx.stats.attempts.push(a);
         }
-        if self.settled(&ev.id, ev.r()) {
+        if self.settled_event(&ev) {
             // folded here already, or a no-op; references to it are settled
             return cx.stats.inc("dup_settled", 1);
         }
@@ -928,7 +1332,14 @@ impl<S: StateMachine> Node<S> {
     }
 
     fn has_tips(&self, tips: &[Tip]) -> bool {
-        tips.iter().all(|t| self.has(&t.0, Some((t.1, t.2, t.3))))
+        tips.iter().all(|t| {
+            self.store.contains_key(&t.0)
+                || if self.calm {
+                    self.retired(t.1, t.2) || self.fseq.get(&t.1).is_some_and(|&f| t.2 <= f)
+                } else {
+                    self.settled(&t.0, (t.1, t.2, t.3))
+                }
+        })
     }
 
     fn on_frontier(&mut self, tips: Vec<Tip>, src: usize, cx: &mut Ctx) {
@@ -939,7 +1350,7 @@ impl<S: StateMachine> Node<S> {
         let mut stack: Vec<String> = tips.into_iter().map(|t| t.0).collect();
         while let Some(x) = stack.pop() {
             // already known, or already stable and folded
-            if self.known[src].contains(&x) || !self.ledger.live.contains_key(&x) {
+            if self.known[src].contains(&x) || (!self.ledger.live.contains_key(&x) && !self.calm_folded.contains(&x)) {
                 continue;
             }
             stack.extend(self.store[&x].1.parents.iter().cloned());
@@ -996,12 +1407,32 @@ impl<S: StateMachine> Node<S> {
             let top = self.top.entry(ev.author).or_default();
             *top = (*top).max(ev.seq);
             self.ledger.add(&ev);
+            if let Ok(op) = S::Operation::deserialize(&ev.payload) {
+                if let Some(tx) = self.ledger.base.dedup_id(&op) {
+                    if let (Some(src), Some(q)) = (ev.payload["_xsrc"].as_str(), ev.payload["_xseq"].as_u64()) {
+                        if let Some(s) = ev.payload["_xsettled"].as_u64() {
+                            let dropped = self.ledger.advance_xshard_floor(src, s);
+                            for id in dropped {
+                                self.seen_xshard.remove(&id);
+                            }
+                        }
+                        let floor = self.ledger.xshard_floor.get(src).copied().unwrap_or(0);
+                        if q > floor {
+                            self.ledger.seen_tx_seq.entry(tx.to_string()).or_insert_with(|| (src.to_string(), q));
+                            self.seen_xshard.insert(tx.to_string());
+                        }
+                    } else {
+                        self.seen_xshard.insert(tx.to_string());
+                    }
+                }
+            }
             if ev.payload["op"] == "evict" {
                 let k = ev.payload["epoch"].as_u64().unwrap_or(0);
                 self.votes.entry(k).or_default().insert(ev.author, ev.clone());
                 if ev.author == self.i && k == self.epoch {
                     // also when replayed: a restarted node never votes twice
                     self.my_vote = Some(vote_change(&ev));
+                    self.epoch_vote_at.get_or_insert(cx.sim.t);
                 }
                 for g in self.void.get_mut(&ev.author).into_iter().flatten() {
                     if g.1.is_none() && k > g.2 {
@@ -1011,8 +1442,16 @@ impl<S: StateMachine> Node<S> {
             }
             if self.is_void(&ev) {
                 self.ledger.void(&ev.id);
+                (cx.hook)(self.i, &ev);
+            } else if self.is_calm_key_op(&ev) {
+                let applied = self.ledger.fold_calm(&ev.id);
+                self.calm_folded.insert(ev.id.clone());
+                self.needs_wal_sync = true;
+                (cx.hook)(self.i, &ev);
+                self.pending_calm_notices.push(json!({"final": ev.id, "applied": applied}));
+            } else {
+                (cx.hook)(self.i, &ev);
             }
-            (cx.hook)(self.i, &ev);
             // stored before its children are checked: they find it here
             self.stored += 1;
             let id = ev.id.clone();
@@ -1054,7 +1493,9 @@ impl<S: StateMachine> Node<S> {
             if !is_stable(&eid, &self.known, self.i, &out) || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s)) {
                 break;
             }
+            let ev = self.store[&eid].1.clone();
             self.ledger.fold(&eid);
+            self.enqueue_xshard_on_fold(&ev, cx);
             let f = self.fseq.entry(author).or_default();
             *f = (*f).max(seq); // each of an author's events descends from the last
             let applied = self.ledger.final_outcome(&eid).flatten();
@@ -1081,11 +1522,59 @@ impl<S: StateMachine> Node<S> {
                 self.store.remove(&eid);
             }
         }
+        let min_live = self.ledger.sorted_live().into_iter().next();
+        let mut calm_ready: Vec<(u64, usize, String, u64)> = self
+            .calm_folded
+            .iter()
+            .filter_map(|eid| self.store.get(eid).map(|(_, ev)| (ev.height, ev.author, ev.id.clone(), ev.seq)))
+            .collect();
+        calm_ready.sort();
+        for (h, author, eid, seq) in calm_ready {
+            let lower_live = self.ledger.live.values().any(|&(_, a, ref id, _)| {
+                a == author && self.store.get(id).is_some_and(|(_, ev)| ev.seq < seq)
+            });
+            if lower_live
+                || !is_stable(&eid, &self.known, self.i, &out)
+                || pending.iter().any(|p| p.get(&author).is_some_and(|&s| seq > s))
+            {
+                continue;
+            }
+            self.calm_folded.remove(&eid);
+            if !self.gone(author, seq) {
+                let f = self.fseq.entry(author).or_default();
+                *f = (*f).max(seq);
+                if min_live.as_ref().is_none_or(|k| (h, author, &eid) < (k.0, k.1, &k.2)) {
+                    self.ledger.folded = self.ledger.folded.take().max(Some((h, author, eid.clone())));
+                }
+            }
+            for k in &mut self.known {
+                k.remove(&eid);
+            }
+            self.store.remove(&eid);
+        }
+        // Prune closed non-RETIRED void gaps once fseq >= hi and no live/pending event precedes hi.
+        let void_authors: Vec<usize> = self.void.keys().copied().collect();
+        for author in void_authors {
+            let fseq = self.fseq.get(&author).copied().unwrap_or(0);
+            let min_live_seq = self
+                .store
+                .values()
+                .map(|(_, ev)| ev)
+                .chain(self.pending.values())
+                .filter(|ev| ev.author == author)
+                .map(|ev| ev.seq)
+                .min()
+                .unwrap_or(u64::MAX);
+            if let Some(gaps) = self.void.get_mut(&author) {
+                gaps.retain(|&(_, hi, _)| !hi.is_some_and(|h| h < RETIRED && fseq >= h && min_live_seq >= h));
+            }
+        }
+        self.void.retain(|_, gs| !gs.is_empty());
         let mut ids: Vec<String> = self.pending.keys().cloned().collect();
         ids.sort();
         for eid in &ids {
             let ev = &self.pending[eid];
-            if self.settled(eid, ev.r()) {
+            if self.settled_event(ev) {
                 let ev = self.pending.remove(eid).unwrap();
                 self.unwait(&ev);
                 cx.stats.inc("dropped_settled", 1);
@@ -1113,6 +1602,17 @@ impl<S: StateMachine> Node<S> {
             if self.is_void(ev) {
                 return json!({"stage": "voided", "applied": false});
             }
+            if self.calm && self.calm_folded.contains(id) {
+                return json!({"stage": "final", "applied": self.ledger.final_outcome(id).flatten().unwrap_or(true)});
+            }
+            if self.calm
+                && !self.can_evict
+                && !self.out.contains(&ev.author)
+                && self.ledger.is_op_monotonic(id) == Some(true)
+                && self.ledger.outcomes().get(id) == Some(&true)
+            {
+                return json!({"stage": "final", "applied": true});
+            }
             return json!({"stage": "tentative", "applied": self.ledger.outcomes().get(id)});
         }
         match self.ledger.final_outcome(id) {
@@ -1131,5 +1631,268 @@ impl<S: StateMachine> Node<S> {
             }
         }
         self.tentative = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::bank::BankLedger;
+    use std::collections::BTreeMap;
+
+    struct NoNet;
+    impl Net for NoNet {
+        fn send(&mut self, _: &mut Sim<Action>, _: Msg, _: Option<usize>, _: &str, _: &str, _: usize) {}
+    }
+
+    fn cx(n: usize) -> Ctx {
+        Ctx {
+            sim: Sim::default(),
+            net: Box::new(NoNet),
+            stats: Stats::default(),
+            hook: Box::new(|_, _| {}),
+            notice: Box::new(|_| {}),
+            n,
+            fetch_after: 10.0,
+            rtx: 200.0,
+            hb: 50.0,
+            t_evict: None,
+            t_retire: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_calm_folded_without_double_apply() {
+        let mut sm = BankLedger(BTreeMap::from([("m0".into(), 1000), ("x0".into(), 1000)]));
+        let mut c = cx(2);
+        let peers = vec!["127.0.0.1:7000".into(), "127.0.0.1:7001".into()];
+        let mut n0 = Node::new(0, peers.clone(), sm.clone());
+        n0.calm = true;
+        n0.mono_keys.insert("m0".into());
+
+        let eid = n0.emit(json!({"op": "deposit", "acct": "m0", "amt": 40}), &mut c);
+        assert!(n0.calm_folded.contains(&eid));
+        assert_eq!(n0.state().0["m0"], 1040);
+        assert_eq!(n0.ledger.live.len(), 0);
+
+        sm.0.clear();
+        let mut n2 = Node::joiner("127.0.0.1:7002".into(), peers[0].clone(), sm);
+        n2.calm = true;
+        n2.mono_keys.insert("m0".into());
+        let mut snap = Snapshot {
+            epoch: n0.epoch,
+            out: n0.out.clone(),
+            peers: vec![peers[0].clone(), peers[1].clone(), "127.0.0.1:7002".into()],
+            void: n0.void.clone(),
+            base: n0.ledger.base.snapshot().unwrap(),
+            folded: n0.ledger.folded.clone(),
+            fseq: n0.fseq.clone(),
+            store: n0.store.values().map(|(_, e)| e.clone()).collect(),
+            count: n0.count,
+            tips: n0.tips.clone(),
+            max_h: n0.max_h,
+            top: n0.top.clone(),
+            calm_folded: n0.calm_folded.clone(),
+            seen_tx: Default::default(),
+            acked_xshard: Default::default(),
+            cluster_id: n0.cluster_id.clone(),
+            next_xseq: n0.next_xseq,
+            xshard_tx_seq: n0.xshard_tx_seq.clone(),
+            acked_base: n0.acked_base,
+            seen_tx_seq: n0.ledger.seen_tx_seq.clone(),
+            xshard_floor: n0.ledger.xshard_floor.clone(),
+        };
+        snap.store.sort_by_key(|e| e.seq);
+        n2.on_msg(None, Msg::Snapshot(Box::new(snap)), &mut c);
+        assert_eq!(n2.state().0["m0"], 1040, "calm_folded must not double-apply on snapshot install");
+        assert_eq!(n2.ledger.live.len(), 0);
+        assert_eq!(n2.status(&eid), json!({"stage": "final", "applied": true}));
+    }
+
+    #[test]
+    fn snapshot_preserves_seen_tx_without_double_credit() {
+        let mut sm = BankLedger(BTreeMap::from([("s1".into(), 1000)]));
+        let mut c = cx(2);
+        let peers = vec!["127.0.0.1:7100".into(), "127.0.0.1:7101".into()];
+        let mut n0 = Node::new(0, peers.clone(), sm.clone());
+        let tx_id = "tx_deadbeef".to_string();
+
+        // Simulate receiving XShardCredit and compacting it out of store.
+        let payload = json!({"op": "deposit", "acct": "s1", "amt": 150, "tx_id": tx_id});
+        n0.on_msg(
+            None,
+            Msg::XShardCredit {
+                tx_id: tx_id.clone(),
+                from: "127.0.0.1:7200".into(),
+                payload: payload.clone(),
+                src_shard: String::new(),
+                xseq: 0,
+                settled: 0,
+            },
+            &mut c,
+        );
+        assert_eq!(n0.state().0["s1"], 1150);
+        for eid in n0.store.keys().cloned().collect::<Vec<_>>() {
+            n0.known[1].insert(eid);
+        }
+        n0.compact(&mut c);
+        assert!(n0.store.is_empty(), "credit event must leave store after compaction");
+        assert!(n0.ledger.seen_tx.contains(&tx_id));
+
+        // Joiner starts from compacted snapshot and receives a late retry of the same XShardCredit.
+        sm.0.clear();
+        let mut n2 = Node::joiner("127.0.0.1:7102".into(), peers[0].clone(), sm);
+        let snap = Snapshot {
+            epoch: n0.epoch,
+            out: n0.out.clone(),
+            peers: vec![peers[0].clone(), peers[1].clone(), "127.0.0.1:7102".into()],
+            void: n0.void.clone(),
+            base: n0.ledger.base.snapshot().unwrap(),
+            folded: n0.ledger.folded.clone(),
+            fseq: n0.fseq.clone(),
+            store: vec![],
+            count: n0.count,
+            tips: n0.tips.clone(),
+            max_h: n0.max_h,
+            top: n0.top.clone(),
+            calm_folded: n0.calm_folded.clone(),
+            seen_tx: n0.ledger.seen_tx.clone(),
+            acked_xshard: n0.acked_xshard.clone(),
+            cluster_id: n0.cluster_id.clone(),
+            next_xseq: n0.next_xseq,
+            xshard_tx_seq: n0.xshard_tx_seq.clone(),
+            acked_base: n0.acked_base,
+            seen_tx_seq: n0.ledger.seen_tx_seq.clone(),
+            xshard_floor: n0.ledger.xshard_floor.clone(),
+        };
+        n2.on_msg(None, Msg::Snapshot(Box::new(snap)), &mut c);
+        assert_eq!(n2.state().0["s1"], 1150);
+        n2.on_msg(
+            None,
+            Msg::XShardCredit {
+                tx_id,
+                from: "127.0.0.1:7200".into(),
+                payload,
+                src_shard: String::new(),
+                xseq: 0,
+                settled: 0,
+            },
+            &mut c,
+        );
+        assert_eq!(n2.state().0["s1"], 1150, "joiner must ignore late cross-shard retry after compaction");
+    }
+
+    #[test]
+    fn xshard_watermark_prunes_seen_tx_and_acked_xshard() {
+        let sm = BankLedger(BTreeMap::from([("s1".into(), 100_000), ("s2".into(), 100_000)]));
+        let mut c = cx(2);
+        let peers = vec!["127.0.0.1:7300".into(), "127.0.0.1:7301".into()];
+        let mut n0 = Node::new(0, peers, sm);
+
+        // Target side: receive > XSHARD_KEEP credits with advancing `settled` watermark.
+        let total = XSHARD_KEEP + 40;
+        for q in 1..=total {
+            let tx_id = format!("tx_{q}");
+            let payload = json!({"op": "deposit", "acct": "s1", "amt": 1, "tx_id": tx_id});
+            let settled = q.saturating_sub(XSHARD_KEEP);
+            n0.on_msg(
+                None,
+                Msg::XShardCredit {
+                    tx_id,
+                    from: "127.0.0.1:7400".into(),
+                    payload,
+                    src_shard: "shard_a".into(),
+                    xseq: q,
+                    settled,
+                },
+                &mut c,
+            );
+        }
+        assert_eq!(n0.state().0["s1"], 100_000 + total as i64);
+        assert!(n0.ledger.seen_tx.len() <= XSHARD_KEEP as usize);
+        assert!(n0.seen_xshard.len() <= XSHARD_KEEP as usize);
+        assert_eq!(n0.ledger.xshard_floor.get("shard_a").copied(), Some(total - XSHARD_KEEP));
+
+        // Late retry of an already-settled xseq=1 must be dropped without crediting again.
+        n0.on_msg(
+            None,
+            Msg::XShardCredit {
+                tx_id: "tx_1".into(),
+                from: "127.0.0.1:7400".into(),
+                payload: json!({"op": "deposit", "acct": "s1", "amt": 500, "tx_id": "tx_1"}),
+                src_shard: "shard_a".into(),
+                xseq: 1,
+                settled: total - XSHARD_KEEP,
+            },
+            &mut c,
+        );
+        assert_eq!(n0.state().0["s1"], 100_000 + total as i64);
+
+        // Source side: enqueue > XSHARD_KEEP outbox items and acknowledge all of them.
+        for q in 1..=total {
+            let ev = CausalEvent::new(
+                0,
+                q,
+                q,
+                vec![],
+                json!({
+                    "op": "withdraw_if",
+                    "acct": "s2",
+                    "amt": 1,
+                    "xshard": {"to": ["127.0.0.1:7400"], "acct": "dst"}
+                }),
+            );
+            n0.ledger.remember(ev.id.clone(), Some(true));
+            n0.enqueue_xshard_on_fold(&ev, &mut c);
+            assert!(!n0.outbox.is_empty(), "expected outbox item for q={q}");
+            n0.on_msg(Some(1), Msg::XShardAck(ev.id), &mut c);
+        }
+        assert!(n0.outbox.is_empty());
+        assert!(n0.acked_base >= total - XSHARD_KEEP);
+        assert!(n0.acked_xshard.len() <= XSHARD_KEEP as usize);
+        assert!(n0.xshard_tx_seq.len() <= XSHARD_KEEP as usize);
+    }
+
+    #[test]
+    fn void_gaps_prune_after_rejoin_compaction() {
+        let sm = BankLedger(BTreeMap::from([("a".into(), 1000)]));
+        let mut c = cx(2);
+        let peers = vec!["127.0.0.1:7500".into(), "127.0.0.1:7501".into()];
+        let mut n0 = Node::new(0, peers, sm);
+        n0.void.insert(1, vec![(2, Some(5), 1), (10, Some(RETIRED), 2)]);
+        n0.fseq.insert(1, 5);
+        n0.compact(&mut c);
+        assert_eq!(n0.void.get(&1), Some(&vec![(10, Some(RETIRED), 2)]));
+    }
+
+    #[test]
+    fn stalled_epoch_recovers_after_mid_vote_death() {
+        let sm = BankLedger(BTreeMap::from([("a".into(), 100)]));
+        let mut c = cx(4);
+        c.t_evict = Some(1.0);
+        let peers = vec![
+            "127.0.0.1:7600".into(),
+            "127.0.0.1:7601".into(),
+            "127.0.0.1:7602".into(),
+            "127.0.0.1:7603".into(),
+        ];
+        let mut n0 = Node::new(0, peers.clone(), sm);
+        // Nodes 0, 1, 2 heard recently; node 3 fell silent at t=0.
+        n0.heard.insert(1, 3.0);
+        n0.heard.insert(2, 3.0);
+        n0.heard.insert(3, 0.0);
+
+        // Node 0 initiates an add-peer vote at t=0.1; node 3 dies before voting.
+        c.sim.t = 0.1;
+        n0.vote((BTreeSet::new(), vec!["127.0.0.1:7604".into()], BTreeSet::new()), &mut c);
+        assert_eq!(n0.epoch, 0);
+        assert!(n0.my_vote.is_some());
+
+        // Past 2.5 * t_evict, node 0 detects node 3 is a silent non-voter while quorum remains.
+        c.sim.t = 3.1;
+        n0.heard.insert(1, 3.0);
+        n0.heard.insert(2, 3.0);
+        n0.advertise(&mut c);
+        assert_eq!(n0.epoch, 1, "stalled epoch must advance when a non-voter went permanently silent");
     }
 }

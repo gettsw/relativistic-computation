@@ -48,12 +48,13 @@ mod ingress;
 mod wal;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rfsa_daemon::apps::bank::{BankLedger, Balances};
@@ -91,13 +92,20 @@ struct Config {
     checkpoint: f64,
     evict: Option<f64>,
     retire: Option<f64>,
+    calm: bool,
+    mono_keys: BTreeSet<String>,
 }
 
 fn parse_args() -> Result<(Config, App), String> {
     let mut m = HashMap::new();
+    let mut calm = false;
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let k = k.strip_prefix("--").ok_or(format!("unexpected argument {k}"))?.to_string();
+        if k == "calm" {
+            calm = true;
+            continue;
+        }
         let v = it.next().ok_or(format!("--{k} needs a value"))?;
         m.insert(k, v);
     }
@@ -160,6 +168,11 @@ fn parse_args() -> Result<(Config, App), String> {
         checkpoint,
         evict: m.get("evict").map(|v| v.parse().map_err(|_| "bad --evict")).transpose()?,
         retire: m.get("retire").map(|v| v.parse().map_err(|_| "bad --retire")).transpose()?,
+        calm,
+        mono_keys: m
+            .get("mono-keys")
+            .map(|s| s.split(',').filter(|k| !k.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default(),
     };
     if cfg.retire.is_some() && cfg.evict.is_none() {
         return Err("--retire needs --evict".into());
@@ -222,9 +235,13 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     if node.addr != cfg.listen.to_string() {
         return Err(io::Error::other(format!("{} belongs to the node at {}", state.display(), node.addr)));
     }
+    node.calm = cfg.calm;
+    node.mono_keys = cfg.mono_keys.clone();
+    node.can_evict = cfg.evict.is_some();
+    node.ensure_cluster_id();
 
-    let sock = Rc::new(UdpSocket::bind(cfg.listen).await?);
-    let net = UdpNet { sock: sock.clone(), blocked: Rc::default(), loss: Rc::default(), key: net::peer_key(&cfg.key) };
+    let sock = Arc::new(UdpSocket::bind(cfg.listen).await?);
+    let net = UdpNet::new(sock.clone(), net::peer_key(&cfg.key));
     let (stream_tx, mut streams) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
     if cfg.evict.is_some() || node.joining.is_some() {
         net::listen_streams(cfg.listen, stream_tx).await?;
@@ -254,6 +271,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
         match entry {
             wal::Entry::Event(ev) => node.restore(ev, &mut cx),
             wal::Entry::Folded { folded } => node.refold(&folded, &mut cx),
+            wal::Entry::XShardAck { xshard_ack } => node.replay_xshard_ack(&xshard_ack),
         }
     }
     let log = Rc::new(RefCell::new(log));
@@ -314,6 +332,14 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
                     std::process::exit(1);
                 }
             }
+            flush_durable(&mut node, &mut cx, &log);
+            if node.needs_checkpoint {
+                node.needs_checkpoint = false;
+                if let Err(e) = checkpoint_now(&node, &state, &mut log.borrow_mut()) {
+                    eprintln!("rfsa-daemon: checkpoint after reemit_mono: {e}; stopping");
+                    std::process::exit(1);
+                }
+            }
         }
         let wake = start + Duration::from_secs_f64(cx.sim.peek().unwrap_or(now() + 1000.0) / 1000.0);
         tokio::select! {
@@ -338,7 +364,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             line = stdin.next_line(), if stdin_open => match line {
                 Ok(Some(l)) => {
                     cx.sim.t = now();
-                    match command(&l, &mut node, &mut cx, &rx) {
+                    match command(&l, &mut node, &mut cx, &rx, &log) {
                         Some(reply) => println!("{reply}"),
                         None => break,
                     }
@@ -347,7 +373,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             },
             Some((l, reply)) = reqs.recv() => {
                 cx.sim.t = now();
-                match command(&l, &mut node, &mut cx, &rx) {
+                match command(&l, &mut node, &mut cx, &rx, &log) {
                     Some(r) => drop(reply.send(r.to_string())), // Err = client already gone
                     None => break,
                 }
@@ -366,6 +392,21 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     Ok(())
 }
 
+fn flush_durable<S: StateMachine>(node: &mut Node<S>, cx: &mut Ctx, log: &RefCell<wal::EventLog>) {
+    for tx_id in node.new_xshard_acks.drain(..) {
+        log.borrow_mut().xshard_ack(&tx_id);
+        node.needs_wal_sync = true;
+    }
+    if node.needs_wal_sync {
+        if let Err(e) = log.borrow_mut().sync() {
+            eprintln!("rfsa-daemon: event log: {e}; stopping before exposing durable finality or ack");
+            std::process::exit(1);
+        }
+        node.needs_wal_sync = false;
+    }
+    node.flush_pending(cx);
+}
+
 fn on_peer<S: StateMachine>(
     src: Option<usize>,
     msg: Msg,
@@ -376,6 +417,7 @@ fn on_peer<S: StateMachine>(
 ) {
     let snapshot = matches!(msg, Msg::Snapshot(_));
     node.on_msg(src, msg, cx);
+    flush_durable(node, cx, log);
     // an installed snapshot replaces the node: the event log no longer matches it, so it must be
     // checkpointed now. If that fails, stop before anything is sent: replaying this log over the
     // old state.json is still exact, but its fold markers would apply to the wrong history
@@ -389,9 +431,12 @@ fn on_peer<S: StateMachine>(
 
 /// A client's payload as one of the application's operations, checked against the checkpoint and
 /// re-serialized, so the event carries exactly what peers will parse; or why not.
-fn op_payload<S: StateMachine>(p: &Value, base: &S) -> Result<Value, String> {
+fn op_payload<S: StateMachine>(p: &Value, base: &S, calm: bool, mono_keys: &BTreeSet<String>) -> Result<Value, String> {
     let op = S::Operation::deserialize(p).map_err(|e| format!("bad payload: {e}"))?;
     base.check(&op).map_err(|e| e.to_string())?;
+    if calm && base.partition_key(&op).is_some_and(|k| mono_keys.contains(&k)) && !base.is_monotonic(&op) {
+        return Err("non-monotonic op rejected on --mono-keys partition".into());
+    }
     let v = serde_json::to_value(&op).map_err(|e| e.to_string())?;
     if v["op"] == "evict" {
         return Err("op \"evict\" is reserved for membership votes".into());
@@ -405,6 +450,7 @@ fn command<S: StateMachine>(
     node: &mut Node<S>,
     cx: &mut Ctx,
     net: &UdpNet,
+    log: &RefCell<wal::EventLog>,
 ) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
@@ -412,8 +458,12 @@ fn command<S: StateMachine>(
     Some(match c["cmd"].as_str() {
         Some("write") if node.joining.is_some() => json!({"error": "joining: not admitted yet, try again shortly"}),
         Some("write") if node.out.contains(&node.i) => json!({"error": "evicted: rejoining, try again shortly"}),
-        Some("write") => match op_payload(&c["payload"], &node.ledger.base) {
-            Ok(p) => json!({"id": node.emit(p, cx)}),
+        Some("write") => match op_payload(&c["payload"], &node.ledger.base, node.calm, &node.mono_keys) {
+            Ok(p) => {
+                let id = node.emit(p, cx);
+                flush_durable(node, cx, log);
+                json!({"id": id})
+            }
             Err(e) => json!({"error": e}),
         },
         Some("status") => match c["id"].as_str() {
@@ -424,8 +474,9 @@ fn command<S: StateMachine>(
             let mut tips: Vec<&String> = node.tips.iter().map(|t| &t.0).collect();
             tips.sort();
             json!({"state": node.state(), "checkpoint": node.ledger.base, "tips": tips,
-                   "delivered": node.count, "epoch": node.epoch, "out": node.out,
-                   "id": node.joining.is_none().then_some(node.i), "peers": node.peers})
+                   "delivered": node.count, "unstable": node.ledger.live.len(),
+                   "outbox": node.outbox.len(), "epoch": node.epoch,
+                   "out": node.out, "id": node.joining.is_none().then_some(node.i), "peers": node.peers})
         }
         Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {
             Ok(p) if p.iter().all(|&j| j < node.peers.len()) => {
@@ -440,6 +491,13 @@ fn command<S: StateMachine>(
                 json!({"ok": true})
             }
             _ => json!({"error": "rate must be a number from 0 to 1"}),
+        },
+        Some("delay") => match (c["base_ms"].as_f64(), c["jitter_ms"].as_f64().or(Some(0.0))) {
+            (Some(b), Some(j)) if b >= 0.0 && j >= 0.0 => {
+                net.delay_ms.set((b, j));
+                json!({"ok": true})
+            }
+            _ => json!({"error": "delay needs non-negative base_ms and optional jitter_ms"}),
         },
         Some("shutdown") => return None,
         _ => json!({"error": "unknown cmd"}),

@@ -1,0 +1,350 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.95in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\emergencystretch=2em
+
+\definecolor{accent}{HTML}{0891B2}
+\definecolor{accent2}{HTML}{7C3AED}
+\definecolor{warncol}{HTML}{B45309}
+\definecolor{muted}{HTML}{475569}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{counterexample}{Counterexample}
+
+\title{\textbf{RFSA: Partition-Available State Replication via Causal DAGs,\\Selective CALM, and Sharded Cells}}
+\author{William Getts}
+\date{December 6, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Leader-based consensus protocols such as Raft give applications strict linearizability, yet stop accepting writes in any minority partition or during an even network split. Pure conflict-free replicated data types (CRDTs) never block on coordination, yet confine developers to commutative updates that cannot directly express conditional state transitions such as bounded withdrawals or compare-and-swap.
+
+We present \textbf{RFSA} (\emph{Relativistic Frame Synchronization Architecture}), a leaderless, clock-free replicated state machine built around a content-addressed causal DAG. Replicas accept writes locally even when partitioned, order delivered events deterministically by $(\mathrm{height}, \mathrm{author}, \mathrm{id})$, and fold prefixes into durable checkpoints once all active peers' frontiers descend from them. Compact $12$-byte settled parent references replace unbounded historical ID retention, bounding steady-state metadata that otherwise grew by roughly $1.2\text{ GB}$ of RAM per day at $200\text{ writes/s}$. We implement both a Python reference model and an async Rust daemon, and verify core convergence, stability, and sharding invariants in Lean~4.
+
+Scaling RFSA exposed two bottlenecks: straggler-induced finality stalls on monotonic writes, and superlinear all-to-all bandwidth ($n^{1.88}$) and memory growth ($n^{2.14}$) as cluster size grows. We address both through two complementary extensions. First, \textbf{selective CALM execution} isolates monotonic-only keys for immediate checkpoint folding and zero replay-buffer queueing---finalizing $50/50$ monotonic writes during a $3\text{v}2$ split on real daemons under $10\%$ UDP loss versus $0/50$ in baseline---while preserving canonical order on shared keys, where naive early folding diverges ($30 \neq 150$). Second, \textbf{causal sharding} partitions state across small ($3$--$5$ node) cells connected by stability-gated, idempotent cross-shard credit receipts, flattening $5$-seed median simulated WAN per-node bandwidth from $494.3$ to $6.6\text{ KB/s}$ at $80$ nodes ($75\times$ reduction) and modeled entry bytes by $272\times$, with quiescent global conservation across permanent author failures and post-compaction joins. We also document two negative results (age-based DAG pruning and Bloom-filter sync) and characterize the proof and fault-model boundaries of our prototype.
+\end{abstract}
+
+\section{Introduction}
+
+Distributed state replication forces an awkward choice between \textbf{stopping during partitions} and \textbf{giving up conditional state}. In quorum protocols such as Raft~\cite{ongaro2014raft}, an operation takes effect only once a majority stores it. When a network splits or a leader becomes unreachable, any minority side---and both sides of an even split---must refuse writes altogether. Conversely, state- or operation-based CRDTs~\cite{shapiro2011crdt} remain available on every replica, but require concurrent operations to commute natively. Conditional operations such as \texttt{withdraw\_if(acct, amt)} or \texttt{compare\_and\_swap} depend on the prior balance or version and therefore cannot be executed blindly as commutative updates without extra coordination or escrow bounds~\cite{balegas2015bounded}.
+
+Physical distributed systems obey causal order rather than a global instantaneous clock~\cite{lamport1978time}. Relativistic programming~\cite{howard2012relativistic,triplett2011generalized} exploited an analogous observation on shared-memory multicore machines: readers proceed without locks while grace-period tracking determines when old state may safely be reclaimed. RFSA transfers this split to partition-prone clusters: accept every client write immediately into a local causal DAG, compute tentative state via deterministic replay as gossip arrives, and wait for global frontier observation only before discarding history or declaring conditional outcomes irreversible.
+
+Because RFSA trades linearizability for write availability, its API makes replication stage explicit rather than hiding it behind a single blocking write call. Writes become \emph{tentative} locally upon emission and cannot be silently lost once persistent (modulo explicit eviction under severe partitions). Conditional operations can tentatively reverse when partitioned histories merge---measured at $0.9\%$ in a $20$-node even split---and clients inspect operation stage to distinguish tentative visibility from finalized checkpoints. Safety never depends on synchronized physical clocks: timers drive only heartbeat cadence and optional eviction.
+
+Even with causal DAG gossip in place, scaling RFSA beyond $3$--$7$ nodes exposed two structural limits. First, global stability requires every live peer's frontier to advance past an event, so a single disconnected or slow peer stalls finality even for pure \texttt{deposit} operations whose outcomes cannot conflict. Second, all-to-all frontier advertisements over a single global DAG caused per-node WAN traffic to scale as $n^{1.88}$ ($1{,}792\text{ KB/node/s}$ at $160$ simulated nodes) and saturated host CPU and socket buffers at $100$ real daemon processes.
+
+This paper makes four contributions:
+\begin{itemize}
+  \item \textbf{Settled causal DAG replication (\S\ref{sec:core}):} We describe RFSA's leaderless DAG protocol and show how $12$-byte settled references eliminate an unbounded delivered-ID set ($\approx 1.2\text{ GB}$ RAM/day at $200\text{ writes/s}$) without failing under clock faults and membership churn.
+  \item \textbf{Documented negative results (\S\ref{sec:negative}):} We show why two tempting optimizations---fixed-height DAG pruning and $1\%$ Bloom-filter sync deduplication---hurt compaction or doubled recovery time during partition heals.
+  \item \textbf{Selective CALM fast-paths (\S\ref{sec:calm}):} We separate key-level monotonic fast-folding from operation-level outcome finality on shared keys, quantify the split-finality gains on simulated and real clusters, and demonstrate the divergence boundary on mixed workloads.
+  \item \textbf{Causal sharding and Lean~4 mechanization (\S\ref{sec:sharding}--\ref{sec:lean}):} We evaluate small $3$--$5$ node cells linked by stability-gated, deduplicated cross-shard credit receipts, prove isolated convergence, prefix immutability, monotonic split safety, and credit permutation invariance in Lean~4 (zero \texttt{sorry}), and characterize the boundary between our mechanized theorems and the Rust runtime.
+\end{itemize}
+
+\section{System Model and Core Protocol}
+\label{sec:core}
+
+\subsection{System Model and Threat Boundaries}
+
+RFSA assumes a crash-recovery process model over an asynchronous packet network that may delay, drop, reorder, or duplicate UDP datagrams. Each replica persists accepted writes and checkpoint progress to local storage and restarts from disk after a crash. Safety does not rely on bounded clock drift or synchronized clocks; physical timers control only heartbeat intervals, retry schedules, and optional peer eviction.
+
+All inter-node UDP frames and TCP snapshot transfers are authenticated with a $32$-byte HMAC-SHA256 tag keyed by a shared cluster secret and binding the sender socket address, a $16$-byte $(\mathrm{boot\_id}, \mathrm{pkt\_seq})$ replay header, and the serialized payload. Receivers enforce per-sender replay protection across a $256$-packet sliding bitmap (retaining up to two recent boot IDs across process restarts) and reject duplicate or stale packets, while still assuming honest, non-Byzantine peers holding the shared symmetric cluster key rather than forward-secret asymmetric session keys. The replicated application implements a deterministic \texttt{StateMachine} interface exposing pure state application, execution checks, and snapshot serialization.
+
+\subsection{Causal DAG Replication}
+
+Each replica maintains an append-only store of content-addressed causal events, an in-memory unstable replay buffer (\texttt{ledger.live}) of delivered operations, a base checkpoint reflecting folded stable history, and a per-peer frontier view tracking what events each peer is known to hold.
+
+To trace a write end to end, suppose node~$0$ receives a client command \texttt{withdraw\_if(a, 40)} while holding frontier tips $T$. It constructs an event $e = (\mathrm{author}, \mathrm{seq}, h, P, \mathrm{payload})$, setting parents $P = T$ and height $h = 1 + \max_{p \in P} p.\mathrm{height}$ (with $\max \emptyset = 0$). The event identifier $\mathrm{id}$ is the first $16$ bytes of the SHA-256 hash of its canonical payload-plus-header JSON encoding. Node~$0$ flushes $e$ to its write-ahead log (WAL) before advertising its updated frontier to peers, inserts $e$ into \texttt{ledger.live}, and returns $\mathrm{id}$ immediately as a tentative write.
+
+Upon receiving an event over UDP, a peer verifies that $e.\mathrm{height}$ strictly exceeds every parent height (rejecting malformed heights) and checks whether all parents in $P$ are already delivered or settled. If any parent is missing, the event waits in a bounded pending buffer while the replica issues round-robin subgraph fetch requests to peers. Once all parents are present, the event enters the delivered set and the unstable replay buffer. At any moment, a replica computes tentative application state by cloning its folded base checkpoint and replaying all buffered unstable events in canonical total order:
+\[
+  (\mathrm{height},\ \mathrm{author},\ \mathrm{id}).
+\]
+Because content hashes break ties identically at every node, any two replicas holding the same delivered set derive identical tentative state without exchanging ordering votes.
+
+Every heartbeat interval (default $50\text{ ms}$), each replica broadcasts its current DAG frontier tips to peers. When a replica receives a peer's frontier advert whose tips it already holds, it merges those tips into its knowledge of that peer's frontier; unknown tips prompt targeted fetch requests. An event $e$ becomes \emph{globally stable} once every active peer's latest known frontier has height at least $e.\mathrm{height}$ and descends from $e$ through stored or settled history. Because no honest node can later emit an event with height at or below $e.\mathrm{height}$ without already having placed it in its frontier, no future event can ever sort before $e$ in canonical order. Stability compaction therefore folds maximal stable prefixes into the durable base checkpoint, synchronizes the WAL via \texttt{sync\_data()}, emits finality notifications, and drops the folded events from \texttt{ledger.live} and the DAG store.
+
+Dynamic membership changes (admission via \texttt{join} and silent-peer removal via \texttt{evict} and \texttt{retire}) run through majority epoch votes recorded inside the same DAG. To avoid leaving partitioned minority writes dangling forever after eviction, voided sequence ranges cancel pending operations from evicted authors when history merges. In our Rust daemon, this base protocol passes a $12$-scenario deterministic conformance suite matching the Python reference simulator across partitions, lost parents, evictions, retirements, and rejoins.
+
+\subsection{Bounding Delivered-ID Metadata via Settled References}
+
+An early bottleneck surfaced in long-running simulations: to prevent infinite re-fetching when a duplicate event arrived or a lagging peer referenced an ancestor that had already compacted into a checkpoint, replicas initially retained a set of every event ID ever delivered. At $200\text{ writes/s}$ ($\approx 17.3\text{M events/day}$), analytical sizing of those $32$-character hex IDs ($\approx 70\text{ B}$ per in-memory hash-set entry and $\approx 35\text{ B}$ in JSON) amounts to roughly $1.2\text{ GB}$ of RAM and $600\text{ MB}$ of snapshot overhead per node per day.
+
+A tempting workaround---evicting delivered IDs older than a fixed wall-clock window---failed in four distinct scenarios during our clock-fault test suite, all involving partitioned peers evicted and later rejoined. Once a replica forgot an ancient folded ID from an evicted peer, it could no longer distinguish a parent it had already compacted from one it had never received, triggering either permanent compaction stalls or infinite fetch loops for phantom ancestors.
+
+RFSA resolves this leak with \textbf{settled references}. Outside the content hash (so event IDs never change), every parent pointer and frontier tip carries a $12$-byte coordinate tuple $[\mathrm{author}, \mathrm{seq}, \mathrm{height}]$. Because every author issues events with strictly increasing sequence numbers, each replica need only maintain the highest compacted sequence number $\mathrm{fseq}[\mathrm{author}]$ per author together with any active void sequence gaps from evictions; closed non-retired gaps $(\mathrm{lo}, \mathrm{hi})$ are pruned once $\mathrm{fseq}[\mathrm{author}] \ge \mathrm{hi}$ and no stored or pending event precedes $\mathrm{hi}$. Any reference whose sequence satisfies $\mathrm{seq} \le \mathrm{fseq}[\mathrm{author}]$ or falls inside a known void gap is immediately recognized as \emph{settled}, satisfying causal dependency checks without storing a single historical event hash.
+
+Beyond DAG parent tracking, auxiliary status and cross-shard deduplication tables remain bounded: finalized status history uses a $10{,}000$-entry sliding window (\texttt{finals}), and cross-shard tracking prunes \texttt{seen\_tx}, \texttt{seen\_xshard}, \texttt{acked\_xshard}, and sequence indexes past a $128$-entry trailing window behind each source shard's contiguous settled watermark (\S\ref{sec:sharding}, \S\ref{sec:limits}).
+
+\section{Negative Results That Shaped the Design}
+\label{sec:negative}
+
+Before turning to CALM execution and sharding, we evaluated two intuitive optimizations for bounding DAG memory and anti-entropy traffic. Both failed in controlled benchmarks and were excluded from the production protocol.
+
+\begin{table}[t]
+\centering
+\caption{Negative-result summary in $20$-node simulator sweeps. Fixed-height pruning creates a sharp compaction-stall cliff; $1\%$ Bloom sync cuts steady traffic but nearly doubles partition heal latency.}
+\label{tab:negative}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}l>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Mechanism & Setup & Upside Observed & Failure Mode \\
+\midrule
+Fixed-height pruning ($d_{\max,h}$ cutoff) & $20$ nodes, $10\%$ loss, $100\text{ ms}$ jitter, $300\text{ ops/s}$, $5\text{ s}$, $3$ seeds & Identical peak memory to baseline above boundary & Below tail stability lag ($92$--$102$ heights): $9$--$96\%$ compaction, $+13$--$31\%$ memory \\
+\midrule
+$1\%$ Bloom-filter sync deduplication & $20$ nodes, $10\%$ loss, $100\text{ ms}$ jitter / $10\text{ s}$ even split & $-60\%$ DAG ($-78\%$ VC+sync) sync replies ($-27\% / -24\%$ total) & Heal time $\approx 2\times$ slower ($188\to 369\text{ ms}$ DAG; $175\to 380\text{ ms}$ VC+sync) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The first failure was \textbf{fixed-height DAG pruning} (Table~\ref{tab:negative}, top). To cap DAG ancestry memory without waiting for lagging peers, we tested discarding stored DAG nodes more than $d_{\max,h}$ heights below the frontier. Across three seeds at $20$ nodes ($300\text{ ops/s}$, $10\%$ packet loss), the largest stability lag in baseline runs was $92$, $100$, and $102$ heights ($\approx 4.0\text{ s}$). Whenever the pruning threshold stayed at or above that worst-case lag, stability compaction had already freed every event, so age pruning saved $0\text{ KB}$. Cutting even a single height below the worst-case lag severed ancestry walks needed by \texttt{is\_stable}, stalling compaction at $9\%$--$96\%$, stranding $1{,}210$--$1{,}526$ unstable events, and raising peak memory by $13\%$--$31\%$ above unpruned baseline. Pruning strictly after stability eliminates the cliff completely.
+
+The second failure was \textbf{Bloom-filter sync deduplication} (Table~\ref{tab:negative}, bottom). Under steady $10\%$ packet loss and $100\text{ ms}$ jitter at $300\text{ ops/s}$, $86\%$ of DAG sync replies were duplicates (mostly held-back events waiting on missing ancestors). Attaching a $1\%$ false-positive Bloom filter of locally held IDs to sync requests cut steady-state sync replies by $60\%$ ($27\%$ total traffic; and $78\%$ sync / $24\%$ total on an earlier vector-clock transport) without hurting median latency ($296 \to 295\text{ ms}$). During a $10\text{ s}$ even partition heal, however, duplicate waste without filtering was already low ($2.2\%$ for DAG, $1.5\%$ for vector clocks), whereas false positives in a $1\%$ filter over thousands of backlog events caused responders to skip genuinely missing events. Recovering those skipped events cost extra $200\text{ ms}$ sync rounds, raising heal-to-majority latency from $188$ to $369\text{ ms}$ ($1.96\times$) on the DAG transport and from $175$ to $380\text{ ms}$ on vector clocks. Because fast partition recovery matters more than steady-state sync overhead, we dropped Bloom sync filtering in favor of architectural sharding.
+
+\section{Selective CALM: Decoupling Finality from Global Observation}
+\label{sec:calm}
+
+\subsection{Monotonicity Boundaries and Finality Semantics}
+
+Under the CALM theorem~\cite{hellerstein2020calm,laddad2023calm}, a distributed program admits a coordination-free, confluent implementation if and only if it is logically monotonic. In our bank ledger benchmark, \texttt{deposit(acct, amt)} is monotonic and associative-commutative over balances, whereas \texttt{withdraw\_if(acct, amt)} depends non-monotonically on whether the canonical prior balance covers \texttt{amt}.
+
+In practice, operation-level monotonicity does not imply that a \texttt{deposit} may be folded into a node's checkpoint independently of concurrent non-monotonic operations on the \emph{same} key. Consider an account initialized to $100$ where a partitioned replica issues \texttt{withdraw\_if(120)} at height~$1$ while another replica accepts \texttt{deposit(50)} at height~$2$. In canonical order $(\text{height } 1 < \text{height } 2)$, \texttt{withdraw\_if(120)} fails against $100$, leaving balance $150$. If a replica eagerly folds the arriving \texttt{deposit(50)} into its checkpoint before seeing height~$1$, the later \texttt{withdraw\_if(120)} observes balance $150 \ge 120$, succeeds, and leaves balance $30 \neq 150$.
+
+To capture what can and cannot finalize without global agreement, RFSA separates three distinct notions that single-leader consensus conflates:
+\begin{enumerate}
+  \item \textbf{Outcome finality:} A guarantee that a specific operation's \texttt{applied} boolean result cannot reverse under future event merges.
+  \item \textbf{Checkpoint finality:} Confirmation that the operation is permanently folded into the durable base checkpoint and reflected in state snapshots.
+  \item \textbf{Cluster-wide visibility:} Propagation of that operation's effect to every peer's state through gossip.
+\end{enumerate}
+
+RFSA implements \textbf{selective CALM} across two opt-in tiers configured via \texttt{-{}-calm} and \texttt{-{}-mono-keys}:
+
+\paragraph{Tier 1: Monotonic-only keys (\texttt{-{}-mono-keys}).}
+Keys declared monotonic-only at cluster startup reject non-monotonic operations at admission. Valid monotonic writes fold into the base checkpoint immediately upon delivery at each node, synchronize the WAL via \texttt{sync\_data()} before emitting finality notifications or returning to clients, report checkpoint finality in \texttt{status} and subscriber streams, and never enter \texttt{ledger.live}. Two subtle mechanics keep causal accounting intact: (i) events remain in the DAG \texttt{store} until globally stable so anti-entropy still delivers missing ancestors to lagging peers, and (ii) frontier advancement walks through fast-folded event sets so non-monotonic operations on other keys never lose causal stability tracking. Snapshots include \texttt{calm\_folded} (alongside \texttt{seen\_tx} and \texttt{acked\_xshard}) so newly joining nodes do not re-apply fast-folded operations during checkpoint sync.
+
+\paragraph{Tier 2: Mixed-key outcome finality.}
+When a key mixes deposits and conditional withdrawals, every operation remains in \texttt{ledger.live} until global stability so canonical order is strictly preserved. However, \texttt{status(id)} reports outcome finality immediately for valid \texttt{deposit} operations because their own execution predicate cannot fail regardless of where they later sort. Note that Tier~2 does \emph{not} achieve checkpoint finality or cross-replica visibility early: subscribers waiting on durable checkpoints still wait for stability, and a concurrent read on another replica will not reflect the deposit until gossip completes. In the current prototype API, \texttt{status(id)} overloads the same JSON string (\texttt{"stage": "final"}, \texttt{"applied": true}) for Tier~2 outcome finality prior to checkpoint compaction; separating \texttt{"outcome\_final"} from \texttt{"checkpoint\_final"} in the schema is a natural next step.
+
+\paragraph{Safely combining \texttt{-{}-calm} with \texttt{-{}-evict} and stalled-epoch recovery.}
+Because monotonic-key writes commute natively, \texttt{-{}-calm} now composes with \texttt{-{}-evict} and peer retirement so permanent node loss no longer stalls DAG storage garbage collection. Eviction cuts still void uncompacted non-monotonic writes past an evicted peer's cut, while skipping monotonic-key operations on \texttt{-{}-mono-keys}; if a partitioned replica folded local monotonic writes prior to eviction and later rejoins via \texttt{Snapshot}, those writes retain \texttt{"final"} status and are queued into \texttt{reemit\_mono}, re-emitted once re-admitted, and durably checkpointed so rapid crash-restarts cannot emit them twice. In addition, if an already-started membership epoch stalls because a non-voting member goes permanently silent while a quorum remains alive, surviving peers abort and advance the stalled epoch after $2.5 \times t_{\mathrm{evict}}$. In our real-daemon integration suite, a $3$-node \texttt{-{}-calm -{}-evict} cluster preserves partitioned monotonic writes across eviction and rejoin and drains \texttt{store} (\texttt{unstable == 0}) after permanent node failure and retirement.
+
+\subsection{Simulator and Real-Daemon Evaluation}
+
+\begin{table}[t]
+\centering
+\caption{Selective CALM simulator sweep ($5$-seed medians, $7$ nodes, $10\text{ s}$ Poisson load at $200\text{ ops/s}$; Exps.~1--2B use $10\%$ loss, $100\text{ ms}$ jitter, $4\text{ s}$ $3\text{v}4$ split; Exp.~3 isolates node~$6$ for $5\text{ s}$ on a calm $0\%$ loss, $5\text{ ms}$ jitter network; simulator local CPU/WAL delay is $0\text{ ms}$). Latencies separate monotonic-key deposits (\texttt{Mono}), mixed-key deposits (\texttt{Dep}), and mixed-key withdrawals (\texttt{Wd}).}
+\label{tab:calm}
+\scriptsize
+\setlength{\tabcolsep}{1.8pt}
+\begin{tabular}{@{}llrrrrrrc@{}}
+\toprule
+Experiment & Mode & Final at Split & \multicolumn{3}{c}{Finality p50 / p99 (ms)} & Peak \texttt{live} & Rev & Conv / Div \\
+\cmidrule(lr){4-6}
+ & & & Mono & Dep & Wd & & & \\
+\midrule
+1. Pure Mono & Baseline & $381/1{,}986$ & $2{,}121.7/6{,}719.7$ & --- & --- & $1{,}358$ & $0$ & True / $0$ \\
+($16$ mono keys) & \texttt{calm\_key} & $\mathbf{1{,}354/1{,}986}$ & $\mathbf{0.0/0.0}$ & --- & --- & $\mathbf{0}$ & $0$ & True / $0$ \\
+\midrule
+2A. Segregated & Baseline & $425/1{,}987$ & $1{,}826.6/5{,}978.8$ & $1{,}780.1/6{,}064.9$ & $1{,}725.2/5{,}957.9$ & $1{,}244$ & $51$ & True / $0$ \\
+($8$ mono, $8$ mixed) & \texttt{calm\_key} & $\mathbf{920/1{,}987}$ & $\mathbf{0.0/0.0}$ & $1{,}780.1/6{,}300.8$ & $1{,}870.2/6{,}230.6$ & $\mathbf{676}$ & $51$ & True / $0$ \\
+\midrule
+2B. Shared & Baseline & $374/1{,}996$ & --- & $2{,}031.1/6{,}346.1$ & $1{,}799.1/6{,}388.7$ & $1{,}337$ & $127$ & True / $0$ \\
+($16$ mixed keys) & \texttt{calm\_op\_ack} & $\mathbf{707/1{,}996}$ & --- & $\mathbf{0.0/0.0}$ & $1{,}799.1/6{,}388.7$ & $1{,}337$ & $127$ & True / $0$ \\
+ & \emph{unsafe fold} & $707/1{,}996$ & --- & $0.0/0.0$ & $1{,}789.4/6{,}365.6$ & $903$ & $188$ & \textbf{False / $681$} \\
+\midrule
+3. Straggler & Baseline & $396/1{,}958$ & $336.6/5{,}225.9$ & $381.4/5{,}185.4$ & $224.4/5{,}247.6$ & $1{,}031$ & $13$ & True / $0$ \\
+(node $6$ out $5\text{ s}$) & \texttt{calm\_key} & $\mathbf{893/1{,}958}$ & $\mathbf{0.0/0.0}$ & $381.4/5{,}185.4$ & $220.1/5{,}247.6$ & $\mathbf{500}$ & $13$ & True / $0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:calm} reports $5$-seed medians from our $7$-node discrete-event simulator sweep ($200\text{ ops/s}$ Poisson arrivals). The \emph{Final at Split} column counts all operations finalized before the partition heals, including pre-split traffic. On monotonic-only and segregated monotonic keys (Experiments~1, 2A, and~3), \texttt{calm\_key} drops monotonic finality delay from medians of $1{,}826.6$--$2{,}121.7\text{ ms}$ ($336.6\text{ ms}$ under straggler isolation) to $0.0\text{ ms}$ in the simulator, eliminates or roughly halves peak \texttt{ledger.live} replay depth ($1{,}358 \to 0$, $1{,}244 \to 676$, and $1{,}031 \to 500$), and preserves conditional reversals ($51$ and $13$, matching the canonical oracle across all seeds). On shared keys (Experiment~2B), \texttt{calm\_op\_ack} gives deposits immediate outcome finality ($707/1{,}996$ vs.\ $374/1{,}996$ cumulative operations final by split end) with zero divergence, whereas unsafe naive early folding diverges across every seed (median $681$ accounts, range $213$--$848$; $188$ reversals vs.\ $127$).
+
+We also evaluated selective CALM with synchronous \texttt{sync\_data()} enabled on $5$ release-built \texttt{rfsa-daemon} processes over loopback under a $3\text{v}2$ split and $10\%$ UDP packet loss, submitting $50$ monotonic-key writes alongside $50$ mixed-key writes ($250\text{ ms}$ split dwell before heal). Without \texttt{-{}-calm}, $0/50$ monotonic operations finalized during the split (checkpoint sum remained at $2{,}000$, peak unstable buffer $60$). With \texttt{-{}-calm -{}-mono-keys m0,m1}, all $50/50$ monotonic operations finalized mid-split, raising the monotonic checkpoint sum to $2{,}300$ before healing and halving peak unstable entries to $30$. Measured locally across OS \texttt{stdin}/\texttt{stdout} pipes including physical \texttt{sync\_data()} to the local NVMe WAL, the combined \texttt{write}-plus-\texttt{status} client round trip took $3.763\text{ ms}$ median ($9.247\text{ ms}$ p99), while the full split-and-heal run (including the $250\text{ ms}$ partition dwell and synchronous flushes) completed in $837.3\text{ ms}$ versus $404.7\text{ ms}$ in baseline with identical post-heal state. In an additional $2$-daemon WAL crash test, killing an isolated node via \texttt{SIGKILL} after fast-folding \texttt{deposit(m0, 25)} restarted cleanly at \texttt{m0=1025} without double-application and converged to $1{,}035$ after heal.
+
+\section{Causal Sharding: Breaking Quadratic Bandwidth and Memory}
+\label{sec:sharding}
+
+\subsection{Why a Global DAG Scales Quadratically}
+
+Replacing $O(n)$-sized vector clocks with content-addressed parent-hash DAGs lowered WAN per-node bandwidth by $5.0\times$--$6.1\times$ in $40$--$160$ node simulations ($5.8\times$--$6.1\times$ at $80$--$160$ nodes; $3$ regions, $10\text{ writes/s/node}$, $1\%$ loss), yet still exhibited superlinear scaling: $\mathrm{bytes} \sim n^{1.88}$ ($1{,}792\text{ KB/node/s}$ at $160$ nodes), $\mathrm{mem} \sim n^{2.14}$ ($9.4\text{ MB}$), and mean parent links per event growing as $n^{0.66}$. The root cause is structural: every replica gossips frontiers to all $n-1$ peers every $50\text{ ms}$, and global stability tracks $n$ distinct knowledge frontiers. Across two loopback runs of real Rust daemons on a $32$-logical-core host under $10\%$ \texttt{tc netem} chaos at $\approx 190\text{ writes/s}$, scaling from $20$ to $50$ to $100$ daemons pushed total CPU usage from $0.5\text{ cores}$ to $2.5\text{ cores}$ to $15.9$--$16.4\text{ cores}$ ($1{,}151$--$1{,}162\text{ KB/node/s}$) and triggered the first UDP receive-buffer drops ($0$--$46$ packets). Gossip fan-out of~$8$ on a single global DAG merely shifts bandwidth into stability latency, delaying compaction to $1.3\text{ s}$ at $50$ nodes and $47\text{ s}$ at $1{,}000$ nodes.
+
+\subsection{Small Causal Cells Linked by WAL-Backed CALM Credits}
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=10mm and 14mm,
+  box/.style={draw=muted!70, rounded corners=4pt, fill=white, font=\small, align=center, inner sep=6pt, minimum height=11mm, minimum width=35mm},
+  arr/.style={-{Stealth[length=2.4mm]}, thick, color=accent},
+  arr2/.style={-{Stealth[length=2.4mm]}, thick, dashed, color=accent2}
+]
+  \node[box] (a1) {\textbf{Shard $A$ ($3$--$5$ nodes)}\\\texttt{withdraw\_if(s0, amt)}};
+  \node[box, right=8mm of a1] (a2) {\textbf{Stability Fold + WAL}\\Compact $\to$ Outbox};
+  \node[box, right=40mm of a2] (b1) {\textbf{Shard $B$ ($3$--$5$ nodes)}\\Canonical \texttt{seen\_tx} dedup};
+  \node[box, right=8mm of b1] (b2) {\textbf{CALM \texttt{deposit}}\\Outcome / Key Fold};
+
+  \draw[arr] (a1) -- (a2);
+  \draw[arr, color=accent2] (a2.east) -- node[above, yshift=3pt, font=\footnotesize, color=accent2]{Cross-shard credit ($\mathrm{tx\_id}$)} (b1.west);
+  \draw[arr2] (b1.south west) to[bend left=20] node[below, yshift=-3pt, font=\footnotesize, color=accent2]{Credit ACK + WAL} (a2.south east);
+  \draw[arr] (b1) -- (b2);
+\end{tikzpicture}%
+}
+\caption{Lock-free cross-shard transfer: a stability-gated debit inside Shard~$A$ emits an HMAC-authenticated, WAL-backed CALM credit receipt to Shard~$B$, deduplicated canonically via \texttt{seen\_tx}.}
+\label{fig:sharding}
+\end{figure}
+
+Rather than ordering unrelated keys in one global DAG, RFSA shards key partitions across independent $3$--$5$ node cells and links cross-shard transfers via stability-gated, idempotent CALM credits (Figure~\ref{fig:sharding}):
+\begin{enumerate}
+  \item Shard~$A$ accepts \texttt{withdraw\_if(src, amt)} annotated with destination shard peers and account.
+  \item Once the debit stabilizes across Shard~$A$, folds with \texttt{applied=true}, and flushes its fold marker via \texttt{sync\_data()}, every active Shard~$A$ replica assigns a deterministic cross-shard sequence \texttt{xseq} and enqueues an outbox entry. The debit author transmits an HMAC-signed \texttt{XShardCredit} carrying $(\mathrm{tx\_id}, \mathrm{src\_shard}, \mathrm{xseq}, \mathrm{settled})$ immediately round-robin to Shard~$B$; non-author Shard~$A$ replicas act as staggered backups weighted by member rank (delaying $(1+\mathrm{rank})\times \mathrm{rtx}$, so healthy transfers incur zero duplicate sends while permanent author loss fails over automatically). When the sender receives an external \texttt{XShardAck}, it logs the acknowledgment to its WAL, forwards it to fellow Shard~$A$ peers to cancel their backup outbox entries, and advances its contiguous acknowledged base \texttt{acked\_base}, pruning \texttt{acked\_xshard} entries older than a trailing $128$-entry window.
+  \item Upon receiving \texttt{XShardCredit}, a Shard~$B$ replica injects a local \texttt{deposit} tagged with $\mathrm{tx\_id}$ (alongside source watermark metadata), calls \texttt{sync\_data()} to commit it to its WAL, and only then returns \texttt{XShardAck}. Duplicate deliveries are suppressed either immediately below the contiguous source floor \texttt{xshard\_floor[src\_shard]} or inside canonical ledger replay via \texttt{seen\_tx}, both transferred across \texttt{Snapshot} on \texttt{-{}-join} while pruning older entries past the trailing $128$-entry window.
+\end{enumerate}
+
+During Rust integration testing under $20\text{ ms} + 15\text{ ms}$ jitter and $5\%$ packet loss, round-robin retries uncovered a classic replication race: when an initial credit packet delayed on the first destination node, a retry reached a \emph{second} Shard~$B$ replica before the first replica's deposit replicated, causing both nodes to emit deposits for the same $\mathrm{tx\_id}$ ($53$ deliveries instead of $48$ at $N=6$). Moving deduplication from per-node ingress maps into canonical ledger replay resolved double-credits under arbitrary retries while preserving final balances across: (a)~pre-ACK author \texttt{SIGKILL}-and-restart WAL replays (\texttt{s0=850, s1=1150}, sum $2{,}000$), (b)~permanent author death (\texttt{SIGKILL} without restart, failing over via Shard~$A$ backups with \texttt{outbox=0}), and (c)~a $4$th node joining Shard~$B$ after the credit compacted out of \texttt{store} while late UDP retries continued (\texttt{s1=1150} across all four replicas).
+
+\paragraph{Quiescent Conservation and Residual Fault Scope.}
+Cross-shard transfers guarantee \emph{quiescent} rather than instantaneous conservation: between Shard~$A$'s debit compaction and Shard~$B$'s credit application, the in-flight amount resides in Shard~$A$'s replicated outbox. Because backups retain outbox entries, Shard~$B$ commits via \texttt{sync\_data()} before acknowledging, and \texttt{Snapshot} transfers \texttt{seen\_tx} and \texttt{acked\_xshard}, quiescent conservation holds across individual replica crashes and post-compaction joins under crash-recovery faults (failing only if all members of a shard lose disk simultaneously or a destination shard stays permanently unreachable).
+
+\subsection{Scaling Results and Daemon Overhead}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.78\textwidth,
+  height=5.2cm,
+  xlabel={Cluster size $n$ (nodes)},
+  ylabel={Bandwidth (KB / node / s)},
+  ymode=log,
+  ymin=4,
+  ymax=1000,
+  xtick={10,20,40,80},
+  legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, /tikz/every even column/.append style={column sep=12pt}},
+  grid=major,
+  grid style={dashed, gray!30}
+]
+\addplot[color=accent2, mark=square*, thick] coordinates {
+  (10, 17.2) (20, 45.0) (40, 161.0) (80, 494.3)
+};
+\addlegendentry{Global RFSA ($n^{1.64}$)}
+\addplot[color=accent, mark=*, thick] coordinates {
+  (10, 7.4) (20, 6.3) (40, 6.5) (80, 6.6)
+};
+\addlegendentry{Sharded $k=5$ + CALM ($n^{-0.05}$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Simulated per-node WAN bandwidth ($5$-seed medians over an equal $5.0\text{ s}$ window; $3$ regions, $1\%$ loss, $10\text{ writes/s/node}$, $10\%$ cross-shard transfers): $k=5$ cells flatten growth to $O(1)$ per node ($75\times$ lower at $n=80$).}
+\label{fig:scaling}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Real-daemon loopback WAN scaling under injected delay ($20\text{ ms} + 15\text{ ms}$ jitter, $5\%$ loss, $30\text{ ops/node}$, $10\%$ cross-shard, $k=3$ cells; $3$ trials per $N$) using identical quiescent termination predicates (\texttt{unstable == 0}, \texttt{outbox == 0}, identical state and tips).}
+\label{tab:daemon-wan}
+\footnotesize
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$N$ (Shards) & Cross-Shard Ops & Global Quiescent (ms) & Sharded Quiescent (ms) & Sum Verified \\
+\midrule
+$6$ ($2$) & $18$ & $471.5$ ($448.0$--$476.7$) & $859.9$ ($805.7$--$892.3$) & $19{,}460$ \\
+$12$ ($4$) & $36$ & $761.0$ ($712.9$--$807.9$) & $1{,}018.3$ ($957.8$--$1{,}106.3$) & $38{,}920$ \\
+$18$ ($6$) & $54$ & $938.8$ ($926.9$--$996.0$) & $1{,}453.9$ ($1{,}368.5$--$1{,}469.2$) & $58{,}380$ \\
+$24$ ($8$) & $72$ & $1{,}531.2$ ($1{,}128.9$--$1{,}575.1$) & $1{,}832.6$ ($1{,}816.4$--$1{,}953.9$) & $77{,}840$ \\
+$30$ ($10$) & $90$ & $1{,}343.0$ ($1{,}328.7$--$1{,}712.6$) & $2{,}020.6$ ($1{,}988.6$--$2{,}197.3$) & $97{,}300$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:scaling} compares Global RFSA against $k=5$ Sharded RFSA across $5$ seeds per cluster size over an identical $5.0\text{ s}$ simulation horizon ($500\text{ ms}$ warm-up, $2{,}000\text{ ms}$ load at $10\text{ writes/s/node}$, $2{,}500\text{ ms}$ calm settle, $10\%$ cross-shard transfers). To isolate network and state scaling, the Python sharding harness relays credits via modulo target selection ($\mathrm{tx\_id} \bmod k$) and shared simulator dedup state without intra-shard Tier~1 fast-folding, whereas the Rust prototype exercises full per-node WAL outboxes, round-robin retries, and canonical \texttt{seen\_tx}. Fitted to $5$-seed medians, scaling exponents drop from $\mathrm{msgs} \sim n^{1.04}$ and $\mathrm{bytes} \sim n^{1.64}$ (Global) to $\mathrm{msgs} \sim n^{0.00}$ ($98.5$--$100.0\text{ msgs/node/s}$) and $\mathrm{bytes} \sim n^{-0.05}$ ($7.4 \to 6.6\text{ KB/node/s}$)---a \textbf{$74.9\times$ bandwidth reduction} at $n=80$ ($494.3$ [range $450.3$--$572.0$] $\to 6.6$ [$6.2$--$6.7$]\text{ KB/node/s}) while matching global balance sums across all seeds. Under an idealized entry-count byte model over DAG and ledger structures (omitting auxiliary tables such as \texttt{seen\_tx}, \texttt{finals}, and \texttt{fseq}), peak modeled footprint drops from $n^{2.27}$ ($2{,}340.4\text{ KB/node}$ at $n=80$) to $n^{0.12}$ ($8.6\text{ KB/node}$, $272\times$ lower). Cross-shard completion latency stays nearly constant across $n=10$--$80$ ($421$--$432\text{ ms}$ p50, $663$--$843\text{ ms}$ p99).
+
+Table~\ref{tab:daemon-wan} reports aligned $3$-trial measurements on real Rust daemons up to $N=30$ ($k=3$ cells vs.\ $N$-node global DAG, $30\text{ ops/node}$). When both architectures are judged by identical quiescent completion predicates over unconstrained localhost loopback, Global finishes faster at $N \le 30$ ($471.5 \to 1{,}343.0\text{ ms}$ vs.\ $859.9 \to 2{,}020.6\text{ ms}$). Two physical mechanisms explain why: cross-shard transfers serialize intra-shard compaction on Shard~$A$, a cross-shard WAN delivery round with synchronous \texttt{sync\_data()} on Shard~$B$, and ACK return before clearing \texttt{outbox}, whereas the global cluster executes two independent local writes without disk \texttt{fsync} or loopback NIC bandwidth contention at $N=30$. Real-binary wall-time superiority for sharding therefore appears only once $N$ and sustained write throughput exceed cluster network or softirq budgets (as seen at $100$ daemons in \S\ref{sec:sharding}).
+
+\section{Mechanized Safety Proofs in Lean 4}
+\label{sec:lean}
+
+We mechanized core RFSA properties across four standalone Lean~4 modules built under the \texttt{v4.35.0} toolchain (zero \texttt{sorry}). To avoid overstating formal guarantees, Table~\ref{tab:lean} maps each proved theorem to its abstraction boundary and the unverified Rust trusted computing base (TCB).
+
+\begin{table}[t]
+\centering
+\caption{Scope of mechanized Lean~4 invariants vs.\ unverified runtime components (zero \texttt{sorry}).}
+\label{tab:lean}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}l>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Module & Key Theorems & Proved Property \& Model Boundary \\
+\midrule
+\texttt{Order.lean} & \texttt{converge} & Duplicate-free permutations of any collision-free event set sort identically under $(\mathrm{height}, \mathrm{author}, \mathrm{id})$ and reach identical deterministic \texttt{replay} states. \\
+\addlinespace[2pt]
+\texttt{Protocol.lean} & \texttt{parent\_before} \newline \texttt{prefix\_fixed} & Fixed honest $n$-node cluster over lossy / reordering network emitting above local $\max H$: parents always precede children; once \texttt{stable}, no future step inserts before it. \emph{Omitted:} eviction, join, crashes, \texttt{fseq}, store GC. \\
+\addlinespace[2pt]
+\texttt{CALM.lean} & \texttt{calm\_order\_irrelevant} \newline \texttt{calm\_early\_fold\_safe} \newline \texttt{unsafe\_early\_fold\_diverges} & Algebraic list-fold theorem: if \texttt{isMono} commutes with all ops, folding \texttt{isMono} early matches canonical replay; \texttt{by decide} counterexample ($30 \neq 150$) on shared keys. \emph{Omitted:} Tier~2 op-acks, \texttt{i64} bounds, \texttt{on\_frontier} / \texttt{Snapshot}. \\
+\addlinespace[2pt]
+\texttt{Sharding.lean} & \texttt{shard\_projection\_eq} \newline \texttt{xshard\_receipt\_irreversible} \newline \texttt{idempotent\_credit\_converges} & Disjoint-key replay projection equals global replay; debit prefix stays fixed after stability; deduplicated credits with consistent $(\mathrm{txId} \to \mathrm{amt})$ converge under permutations. \emph{Omitted:} global sum conservation, retry liveness, outbox crash recovery. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Collectively, the Lean proofs verify the algebraic core of RFSA: clock-free deterministic convergence, prefix immutability under honest causal delivery, commutation conditions for Tier~1 early folding (with an explicit counterexample), key-disjoint shard independence, and credit permutation invariance. Establishing full implementation refinement from the Rust daemon---covering WAL durability, settled-reference arithmetic, dynamic membership voting, and cross-shard outbox liveness---remains future work.
+
+\section{Experimental Setup and Comparisons Against Raft and Clock Faults}
+\label{sec:eval}
+
+All benchmarks reported here were executed on an Intel Core i9-14900HX host ($24$ cores / $32$ logical processors; single local NVMe SSD) running Windows (for native Rust daemon tests under \texttt{rustc 1.99.0} and Python~$3.14.7$ simulations) and WSL2 Ubuntu~$24.04$ (for Linux \texttt{tc netem} loopback chaos up to $100$ daemons). Simulator runs reflect single seeded deterministic discrete-event executions unless stated otherwise, and all real-daemon runs execute on loopback within a single host.
+
+To ground RFSA's design trade-offs against consensus and optimistic concurrency control (OCC), we synthesize three comparison suites from our benchmark archive (noting that \emph{durable} latency in consensus comparisons denotes linearizable commit for Raft vs.\ tentative quorum replication for RFSA, rather than post-stability disk checkpointing):
+
+\begin{itemize}
+  \item \textbf{Calm $20$-node split ($300\text{ ops/s}$, $10\text{ s}$ even split, $5\text{ ms}$ network):} Neither partition holds a majority during a $10\text{v}10$ split. Raft committed $0$ of $3{,}034$ writes during the split, whereas RFSA accepted all $3{,}034$ writes locally ($0$ quorum-replicated during the split; $30/3{,}506$, or $0.9\%$, of conditional operations later reversed after merge). After connectivity healed, Raft clients retrying on a $1\text{ s}$ timer took $1{,}005\text{ ms}$ to commit the backlog. Our earlier vector-clock simulator reached quorum replication in $455\text{ ms}$ via retransmission (producing a $14.6\times$ traffic burst vs.\ Raft's $3.0\times$), while DAG anti-entropy healed in $188\text{ ms}$ with only a $1.2\times$ traffic burst.
+  \item \textbf{High-jitter $20$-node chaos ($1{,}000\text{ ops/s}$, $100\text{ ms}$ jitter / $10\%$ loss; $200\text{ ms}$ / $15\%$ severe):} Under chaos, RFSA achieved $2.9\times$ lower p99 replication latency than an unbatched Raft baseline without PreVote or CheckQuorum ($538\text{ ms}$ vs.\ $1{,}577\text{ ms}$; severe: $1{,}131\text{ ms}$ vs.\ $2{,}248\text{ ms}$), while OCC over Raft collapsed under high contention ($2$ hot keys: $5\text{ ops/s}$ chaos vs.\ $925\text{ ops/s}$ in RFSA) and lagged under $15\%$ loss even at $1{,}000$ keys ($535$ vs.\ $871\text{ ops/s}$). However, RFSA's median replication latency was roughly $2\times$ higher than Raft's ($395$ vs.\ $189\text{ ms}$ chaos; $756$ vs.\ $395\text{ ms}$ severe), and its majority-replicated operations remain reorderable until global stability.
+  \item \textbf{Clock-fault stress ($5$ nodes, $432$ runs across $6$ seeds, $300\text{ writes/s} + 300\text{ reads/s}$):} When a partitioned leader's clock ran $90\%$ slow, Lease-Read Raft served $74$--$92$ stale reads on calm networks ($0$--$34$ under $15\%$ loss). By contrast, \emph{both} ReadIndex Raft (which issues a heartbeat round rather than trusting local leases) and RFSA served zero stale reads and preserved their respective safety invariants across all $432$ runs. RFSA paid three costs for availability under partitions (measured at $250\text{ ms}$ polling resolution): a $90\%$ slow peer stretched calm settle latency from $250\text{ ms}$ to $750\text{ ms}$ (and severe settle from $500$--$750\text{ ms}$ to $1{,}250\text{ ms}$), evicted peers lost $104$--$162$ voided writes under $2\text{ s}$ isolation ($268$--$392$ under $5\text{ s}$ pauses at $15\%$ loss), and conditional outcomes flipped $10$--$161$ times per run across the suite ($11$--$38$ calm and $64$--$148$ severe even with healthy clocks).
+\end{itemize}
+
+\section{Related Work}
+
+RFSA intersects four lines of distributed systems and concurrency research.
+
+\paragraph{Optimistic replication and explicit tentative state.}
+Bayou~\cite{terry1995bayou} pioneered disconnected local writes, deterministic rollback-and-redo conflict resolution, and explicit tentative versus committed notifications, later echoed in weakly consistent key-value stores like Dynamo~\cite{decandia2007dynamo}. RFSA replaces Bayou's primary-commit bottleneck with leaderless global frontier stability and replaces arbitrary merge procedures with canonical content-addressed DAG ordering plus CALM fast-paths.
+
+\paragraph{Causal consistency and metadata bounds.}
+COPS~\cite{lloyd2011cops} provides causal+ consistency across geo-distributed shards by tracking nearest causal dependencies and checking them asynchronously across datacenters. Dotted Version Vectors~\cite{preguica2010dvv} compress version vectors cleanly for key-value siblings without client-ID explosion. RFSA instead binds $12$-byte parent coordinates directly to an append-only causal DAG and uses settled per-author sequence bounds (\texttt{fseq} and void gaps) so closed history leaves memory without losing causal closure.
+
+\paragraph{Hybrid consistency, invariants, and CALM.}
+RedBlue consistency~\cite{li2012redblue} separates fast commutative ``blue'' updates from globally serialized ``red'' actions, while Indigo~\cite{balegas2015indigo} and Bounded-Counter CRDTs~\cite{balegas2015bounded} preserve numeric invariants via local escrow allocations that require background rebalancing when exhausted. Guided by the CALM theorem~\cite{hellerstein2020calm} and recent CRDT query extensions~\cite{laddad2023calm}, RFSA keeps arbitrary non-monotonic state machines inside canonical cells without escrow limits while promoting monotonic partitions and cross-shard receipts to wait-free CALM execution.
+
+\paragraph{Leaderless consensus, DAGs, and relativistic programming.}
+Leaderless quorum protocols such as EPaxos~\cite{moraru2013epaxos} commit non-conflicting commands in one round trip while still requiring reachable quorums across partitions. Modern BFT systems such as Narwhal and Tusk~\cite{danezis2022narwhal} use a certified causal DAG to decouple high-throughput data dissemination from zero-overhead ordering under quorum assumptions. RFSA instead targets crash-recovery availability in partitioned clusters and draws its separation between speculative execution and quiescent reclamation from relativistic concurrent programming~\cite{howard2012relativistic,triplett2011generalized}. Notably, replacing RFSA's all-$n$ stability predicate with quorum-certified checkpoints inside cells would close the straggler GC gap left open by \texttt{-{}-calm}.
+
+\section{Limitations and Conclusion}
+\label{sec:limits}
+
+\paragraph{Limitations.}
+While settled-reference DAG compaction, sequence-watermarked cross-shard pruning ($128$-entry trailing window with closed void-gap removal), safe \texttt{-{}-calm} + \texttt{-{}-evict} composition, stalled-epoch recovery ($2.5\times t_{\mathrm{evict}}$), and per-sender HMAC replay protection (\texttt{(boot\_id, pkt\_seq)} with a $256$-packet sliding bitmap) are implemented and verified across the Rust unit and real-daemon integration tests, two practical boundaries remain open. First, all real-daemon benchmarks ran on a single host over loopback, and multi-host physical WAN evaluation and multi-day runs of the extended multi-shard CALM soak harness (\texttt{tests/soak.py} with \texttt{-{}-calm -{}-mono-keys} and \texttt{-{}-shards}) remain future work. Second, RFSA still assumes honest peers sharing a cluster HMAC secret (lacking forward-secret asymmetric session key rotation or Byzantine tolerance), and permanently retired author slots retain a single terminal interval marker per retired slot while \texttt{finals} retains up to $10{,}000$ recent status outcomes.
+
+\paragraph{Conclusion.}
+RFSA demonstrates that partition-available causal DAG replication need not suffer from unbounded metadata leaks, straggler finality stalls on commutative updates, or $O(n^2)$ cluster-wide broadcast storms. By bounding causal history with $12$-byte settled references, isolating monotonic keys for immediate CALM folding while respecting shared-key canonical replay, and organizing clusters into small $3$--$5$ node cells connected by deduplicated cross-shard credit receipts, RFSA delivers immediate availability on local partitions and flat per-node bandwidth scaling---with core ordering, stability, monotonicity, and credit-convergence invariants verified in Lean~4.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

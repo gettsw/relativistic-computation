@@ -70,6 +70,10 @@ impl Daemon {
         self.cmd(json!({"cmd": "loss", "rate": rate}))
     }
 
+    pub fn delay(&mut self, base_ms: f64, jitter_ms: f64) -> Value {
+        self.cmd(json!({"cmd": "delay", "base_ms": base_ms, "jitter_ms": jitter_ms}))
+    }
+
     pub fn shutdown(&mut self) {
         writeln!(self.stdin, "{}", json!({"cmd": "shutdown"})).unwrap();
         assert!(self.child.wait().unwrap().success());
