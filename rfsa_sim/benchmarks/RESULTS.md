@@ -435,6 +435,291 @@ Growth exponents vs n (per node):
 - **Simulator CPU:** the DAG ran 9–16x faster in this simulator, mostly because the vector-clock
   path does numpy work per message. That says little about production costs.
 
+### 10b. Fixed cluster write rate: data vs overhead (DAG, 10 to 160 nodes)
+
+`python -m rfsa_sim.benchmarks.scale_transport --variants dag --nodes 10 20 40 80 160 --total-rate 400`
+(raw: `results/scale_transport_total400.json`). Same network as above, but the cluster writes 400/s at
+every n (10 per node at 40 nodes) instead of 10/s per node. Every node must receive every write, so
+the data each node needs is the same at every n; whatever still grows is protocol overhead. Bytes are
+split by message kind. The 40-node row equals section 10's DAG row, as it should.
+
+| n | KB / node / s | event KB | frontier KB | sync reply KB | frontier share | event B / msg | frontier B / msg | peak memory / node | durable p99 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 60 | 24 | 26 | 9.7 | 43% | 158 | 148 | 0.13 MB | 157 ms |
+| 20 | 112 | 33 | 66 | 12.9 | 59% | 199 | 178 | 0.29 MB | 130 ms |
+| 40 | 214 | 41 | 158 | 14.6 | 74% | 245 | 207 | 0.47 MB | 101 ms |
+| 80 | 366 | 46 | 307 | 12.8 | 84% | 273 | 199 | 0.67 MB | 93 ms |
+| 160 | 822 | 50 | 758 | 13.6 | 92% | 297 | 244 | 1.6 MB | 94 ms |
+
+Growth exponents vs n, with the 10 writes/s per node sweep (same command without `--total-rate`) for
+comparison:
+
+| | total bytes | event bytes | frontier bytes | event B / msg | frontier B / msg | peak memory |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed cluster rate | n^0.92 | n^0.26 | n^1.19 | n^0.23 | n^0.16 | n^0.84 |
+| 10 writes/s per node | n^1.72 | n^1.61 | n^1.71 | n^0.58 | n^0.68 | n^2.10 |
+
+- **Per-node bytes ≈ (messages per node) × (bytes per message), and both factors grow with n.** The
+  message count grows with the peer count: frontier adverts go to n−1 peers 20 times a second. The
+  message size grows with the cluster write rate: frontiers and events carry one reference per
+  concurrent head, and more writes in flight means more heads. Section 10's near-n² is the product
+  of the two. Holding the cluster rate fixed removes most of the size factor (frontier B/msg n^0.68 to
+  n^0.16); gossip fan-out would remove the count factor.
+- **With the data held constant, overhead is the whole growth, and it grows about n^1.2.** Event
+  traffic (the data) is nearly flat: 158 to 174 event messages per node per second, bytes n^0.26 only
+  because events carry more parent references with more authors. Frontier adverts go from 43% to 92%
+  of the bytes.
+- **Memory follows the same split.** Per-peer knowledge sets are n × the unstable backlog; the backlog
+  depends on the cluster rate, so memory drops from n^2.10 to n^0.84.
+- **Consequence for the bandwidth goal:** at a fixed write rate per node, every node must take in
+  about 10·n events per second, so no transport can give flat per-node bandwidth under full
+  replication. The reachable target is bytes ∝ cluster write rate, which needs the advert count to
+  stop growing with n (gossip) and their size to stop growing with the write rate.
+
+### 10c. Local regions instead of full replication (DAG, 10 to 160 nodes)
+
+`python -m rfsa_sim.benchmarks.regions` (code and design notes in its docstring). Nodes sit on a
+ring and the accounts are split into n regions of 2 accounts. Region g is replicated only by the r
+nodes g … g+r−1, so each node hosts r replicas, and each region runs the replica among its r nodes.
+Bank operations on different accounts commute, so regions need no order between them. Each node
+writes 10/s to accounts of the regions it covers. Network as section 10 (3 WAN regions by
+node % 3, so every chain link crosses a WAN boundary). There are **no operations across regions**
+yet. Traffic is per node over the 2 s load window; settle is submit to folded at all r replicas,
+with a 6 s heal so every write settles. All 42 runs below converged (every replica equals its
+region's canonical replay) with no write left unsettled.
+
+Two ways to learn stability inside a region:
+- **adverts:** the unchanged replica. Every replica sends its frontier to the r−1 others 20 times a
+  second, so a node sends r(r−1) adverts per tick.
+- **chain:** no adverts. A region's replicas form a chain along the ring, so every chain link is a
+  ring link. Holdings are causally closed, so a replica's holdings are r numbers (highest seq per
+  author). The chain passes back the minimum, D, together with each replica's own seq, S, and the
+  head forwards both as G and H. An event folds once G says every replica holds it and this
+  replica holds everything up to H. A node sends at most one message per tick to each ring
+  neighbour: the entries that changed, for all its regions at once, on a reliable in-order stream
+  with a cumulative ack. Neighbours also exchange holdings, and a replica that falls behind a
+  neighbour asks it for a sync, which replaces the adverts' loss recovery.
+
+  A first version folded on G alone and left a region with one replica's balance wrong. G says
+  everyone holds e, but a replica can still lack a lower-sorting event that a peer wrote before it
+  saw e. The adverts rule avoids this by walking a peer's tips only once all of them are here; H
+  is the chain's version of that guarantee. Over 80 seeds at 10 nodes (r = 3 and 5), folding on G
+  alone diverged in 10 (all at r = 3); with H, none did. `test_chain_stability_converges_and_settles_every_write`
+  runs two of the failing seeds.
+
+**Flat in n** (raw: `results/regions.json`; 20, 40 and 80 nodes lie on the same lines):
+
+| n | r | stability | KB / node / s | event KB | control KB | peak memory | durable p99 | settle p50 / p99 |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 10 | 3 | adverts | 7.4 | 1.9 | 5.1 | 2 KB | 91 ms | 247 / 417 ms |
+| 160 | 3 | adverts | 7.5 | 1.9 | 5.2 | 2 KB | 99 ms | 249 / 454 ms |
+| 10 | 3 | chain | 3.8 | 1.9 | 1.7 | 3 KB | 102 ms | 520 / 808 ms |
+| 160 | 3 | chain | 3.8 | 1.9 | 1.8 | 4 KB | 100 ms | 551 / 806 ms |
+| 10 | 5 | adverts | 23.2 | 4.1 | 18.4 | 3 KB | 94 ms | 267 / 468 ms |
+| 160 | 5 | adverts | 22.1 | 3.9 | 17.4 | 4 KB | 92 ms | 263 / 459 ms |
+| 10 | 5 | chain | 7.2 | 4.0 | 3.0 | 8 KB | 89 ms | 969 / 1,420 ms |
+| 160 | 5 | chain | 7.0 | 3.9 | 2.9 | 8 KB | 93 ms | 986 / 1,319 ms |
+
+Every growth exponent vs n is between −0.01 and 0.02 for traffic and settle time (memory up to
+n^0.12, at 2–8 KB). Against full replication at the same per-node write rate (section 10b's
+comparison sweep, 160 nodes): 3,070 KB/node/s and 9.5 MB become 7.5 KB/node/s and 2 KB at r = 3
+with adverts, and 3.8 KB/node/s with the chain. The full-replication figure is a whole-run average,
+which includes idle heal time, so the gap over the load window is larger still.
+
+**Growing r at 40 nodes** (`--nodes 40 --r 3 5 7 9 13 17 --stability adverts chain`, raw:
+`results/regions_r.json`):
+
+| r | adverts KB / node / s | of which frontier | chain KB / node / s | of which link | event KB (both) | settle p50 adverts / chain | peak memory adverts / chain |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 7.4 | 5.1 | 3.9 | 1.8 | 1.9 | 253 / 550 ms | 2 / 3 KB |
+| 5 | 21.8 | 17.2 | 7.1 | 3.0 | 3.8 | 262 / 981 ms | 3 / 7 KB |
+| 7 | 45.2 | 37.7 | 10.4 | 4.0 | 6.1 | 274 / 1,411 ms | 6 / 13 KB |
+| 9 | 73.2 | 63.5 | 13.2 | 4.8 | 7.9 | 283 / 1,828 ms | 8 / 19 KB |
+| 13 | 156.6 | 141.6 | 18.7 | 5.9 | 12.1 | 296 / 2,661 ms | 11 / 35 KB |
+| 17 | 275.0 | 255.2 | 23.4 | 6.8 | 15.9 | 306 / 3,473 ms | 15 / 48 KB |
+
+| growth vs r | bytes | settle p50 | peak memory |
+|---|---:|---:|---:|
+| adverts | r^2.08 | r^0.11 | r^1.10 |
+| chain | r^1.04 | r^1.06 | r^1.56 |
+
+- **Adverts cost r(r−1), the chain costs about r.** Frontier bytes are 0.85–0.94 KB/s per
+  region-peer pair, so C(r) ≈ 20·r(r−1)·s_a + λ·(r−1)·s_e with s_a ≈ 44 B and s_e ≈ 100 B. Chain
+  control grows only r^0.77 (1.8 to 6.8 KB/s), so from r = 7 on the data itself (λ·(r−1), about
+  1 KB/s per extra replica) is most of the chain's traffic: it is near the floor that replication
+  sets. At r = 17 the chain sends 12x less than adverts.
+- **The chain pays in settle time, about 210 ms per extra replica.** A write settles after D has
+  travelled to the head and G back, 2(r−1) hops, each about 105 ms here: 70 ms of WAN, since every
+  ring link crosses a WAN boundary in this layout, plus base delay, jitter and up to one 50 ms
+  tick. Adverts settle in about the slowest of r arrivals, nearly flat in r. Durable latency (a
+  majority holds the write) is the same for both and falls slightly with r. A ring laid out by
+  geography would cut most of the 70 ms per hop.
+- **Memory follows settle time** (Little's law: what a node holds ≈ write rate × time to settle,
+  summed over its r regions). The chain holds writes longer, so its memory grows faster: r^1.56,
+  48 KB at r = 17, against r^1.10 for adverts.
+
+**r set by durability** (`--r-auto`, raw: `results/regions_auto.json`): r is the smallest odd r
+with n · P(a region loses its majority) ≤ 10⁻⁶ when each node fails with probability 1%. That gives
+r = 9 from 10 to 80 nodes and r = 11 at 160, and larger r beyond: 11 at 1,000 nodes, 13 at 10⁴, 15
+at 10⁵. Since cost depends on r alone, the r sweep above gives the cost at those sizes.
+
+| n | r | adverts KB / node / s | chain KB / node / s | settle p50 adverts / chain |
+|---:|---:|---:|---:|---:|
+| 10 | 9 | 76.0 | 13.9 | 279 / 1,738 ms |
+| 40 | 9 | 73.2 | 13.2 | 283 / 1,828 ms |
+| 80 | 9 | 76.1 | 13.3 | 287 / 1,869 ms |
+| 160 | 11 | 111.8 | 15.4 | 288 / 2,267 ms |
+
+- **Total cost is N log N with the chain and N log² N with adverts.** Cost per node depends only on
+  r, and r grows as log N to hold the system's failure odds fixed. The chain's cost per node is
+  about linear in r, adverts' about quadratic. From 80 to 160 nodes r goes 9 to 11: chain cost
+  rises 16% (linear in r predicts 22%), adverts 47% (r(r−1) predicts 53%).
+- **What the chain gives up:** settle time grows with r, so with r ∝ log N it grows as log N too
+  (1.7 to 2.3 s here), and a failed node stalls stability for every region whose chain passes
+  through it until eviction routes around it. That second cost is not measured yet.
+- **What this does not show.** With no cross-region operations, flat cost in n is close to
+  guaranteed by construction. These runs show that nothing else in the replica (membership, sync,
+  compaction) is global, and they set the baseline for operations that cross regions.
+- **What regions give up.** Durable means a majority of a region's r replicas, not of all n nodes.
+  A global question (total balance) has no single replica that can answer it; it needs a snapshot
+  assembled from every region.
+
+### 10d. Stability without a head: the two-way sweep
+
+The chain's head is a special replica: every report passes through it, and every replica waits for
+G to come back from it. `--stability sweep` removes it. The minimum and the own seqs travel both
+ways along the same links: each replica gets min(top) and S over everyone before it from its
+predecessor (L, SL) and over everyone after it from its successor (the chain's D, S), and computes
+G = min(L, D) and H = max(SL, S) itself. Every replica runs the same rule and talks only to its two
+ring neighbours. Each side's minimum arrives in one message with its seqs, so the chain's safety
+argument holds per side. 80 seeds at 10 nodes (r = 3 and 5, including the two seeds that broke the
+G-only chain) all converged with nothing unsettled; every run below converged too.
+
+| r (n = 40) | chain KB / node / s | sweep KB / node / s | settle p50 chain / sweep | settle p99 chain / sweep | peak memory chain / sweep |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 3.9 | 3.8 | 550 / 347 ms | 853 / 544 ms | 3 / 2 KB |
+| 5 | 7.1 | 7.0 | 981 / 579 ms | 1,282 / 838 ms | 7 / 5 KB |
+| 9 | 13.2 | 13.5 | 1,828 / 1,023 ms | 2,171 / 1,339 ms | 19 / 14 KB |
+| 17 | 23.4 | 24.7 | 3,473 / 1,868 ms | 3,783 / 2,166 ms | 48 / 37 KB |
+
+- **Settle time halves:** about 105 ms per extra replica instead of 210 (sweep r^0.97). A write is
+  folded everywhere once the reports from both ends of the region have crossed it, r−1 hops,
+  instead of reaching the head and coming back, 2(r−1).
+- **Bytes are the same, within 5%** (r^1.09 vs r^1.04): L and SL change a little more often than
+  the head's G and H, so link bytes are 8.1 instead of 6.8 KB/s at r = 17.
+- **Memory falls with settle time** (37 instead of 48 KB at r = 17), as Little's law predicts.
+- **Flat in n** (raw: `results/regions_sweep_n.json`): 3.7 KB/node/s and 347 ms p50 at r = 3 from
+  10 to 160 nodes; with r from durability (`results/regions_auto.json`) 13.7 KB/s and 1.05 s at 80
+  nodes, 16.1 KB/s and 1.26 s at 160 (chain: 15.4 KB/s and 2.27 s).
+- **Settle is still linear in r.** With nearest-neighbour links only, a report needs r−1 hops to
+  cross the region, so r−1 is the floor for any structure on these links. Settle time in log r
+  without a special replica needs longer links (recursive doubling: distances 1, 2, 4, …) at about
+  log r times the bytes. Not built. A failed middle replica still stalls the region until eviction,
+  as for the chain; not measured.
+
+### 10e. Placement: order each region's replicas by zone
+
+In the layouts above, WAN zone = ring position % 3, so every ring link crosses a WAN boundary: the
+worst case for the chain and the sweep, whose reports move only along ring links. `--layout zoned`
+gives zones in blocks of consecutive positions. It uses the fewest blocks (so the fewest zone
+crossings along a region's path) for which the regions are spread as well as on the ring: no more
+regions with a majority in one zone, and no region with more replicas in one zone than the ring's
+worst. That keeps what a zone outage costs unchanged. A first version checked only the worst
+region; at r = 3 it put 2 of 3 replicas of most regions in one zone, which showed up as a 24 ms
+durable p50. At r = 3 nothing better than the ring is possible (3 replicas in 3 zones), so zoned
+equals ring there. Raw: `results/regions_layout.json`, `results/regions_layout_auto.json`.
+
+| r (n = 40) | WAN hops per region path, ring / zoned | sweep settle p50, ring / zoned | chain settle p50, ring / zoned | sweep memory, ring / zoned |
+|---:|---:|---:|---:|---:|
+| 5 | 3.9 / 2.1 | 579 / 447 ms | 981 / 715 ms | 5 / 4 KB |
+| 9 | 7.8 / 2.4 | 1,023 / 660 ms | 1,828 / 1,133 ms | 14 / 10 KB |
+| 13 | 11.7 / 2.7 | 1,463 / 865 ms | 2,661 / 1,440 ms | 23 / 17 KB |
+| 17 | 15.6 / 2.4 | 1,868 / 1,054 ms | 3,473 / 1,800 ms | 37 / 25 KB |
+
+- **Settle time falls 1.8x at r = 17, with no change in bytes** (sweep 23.8 KB/node/s against
+  24.7) and the same durable latency (78 ms p50). Adverts barely change (306 to 301 ms): they go
+  direct, so they cross zones either way.
+- **With r from durability:** 160 nodes, r = 11, the sweep settles in 733 ms p50 against 1,255 ms on
+  the ring and 2,267 ms for the ring chain. It is still flat in n (636 to 733 ms from 10 to 160
+  nodes).
+- **The tick is now the main cost.** Fitting settle ≈ c + 16 hops + w × WAN hops to the two r = 17
+  sweep rows gives w ≈ 62 ms per WAN crossing and about 55 ms for every other hop. Base delay and
+  jitter are about 15 ms of that; most of the rest is waiting for the next 50 ms tick, at both the
+  link and the compaction. I had predicted 35 ms per local hop and 0.7 s at r = 17. Forwarding a
+  changed minimum at once, instead of on the next tick, is the next lever. Not built.
+- **Settle time still grows with r** (r^0.65 here, since most of the added hops are local); it
+  stays linear in the number of hops.
+- 80 zoned runs (chain and sweep, 10 nodes r = 5 and 20 nodes r = 7, 20 seeds each) all converged
+  with nothing unsettled.
+
+### 10f. Transfers across regions
+
+`--cross f` turns a share f of the writes into transfers to an account in another region, chosen
+uniformly, so almost always far away on the ring. A transfer runs in two steps:
+- **Debit:** a withdraw_if in the source region, carrying the destination. Whether it goes through
+  is final once it folds there; before that, an event that sorts earlier could still change the
+  balance it sees.
+- **Credit:** the replica that wrote the debit, on folding it, sends a deposit to one replica of
+  the destination region, retrying until acked. That replica emits it once.
+
+A deposit cannot fail, so the two regions never coordinate: no locks, no two-phase commit, no
+global order. The price is money in flight, held by neither region, from the debit's fold until
+the credit lands. Transfer amounts go up to 400 (other writes up to 60), so 8–10% of debits are
+rejected for funds and the no-credit path runs too.
+
+**Checks.** On top of every replica matching its region's replay, `converged` now requires that
+the credits across all regions are exactly the debits that went through in the canonical replay,
+each once. Two broken variants fail this check on every seed tried: crediting regardless of the
+outcome, and every replica crediting with no dedupe. Over 80 runs with f = 0.5 (sweep on both
+layouts, chain, adverts; 20 seeds each; 7,780 transfers, 580 rejected), every run passed.
+
+**Cost is flat in n.** Sweep, zoned layout, r = 9, 6 seeds per cell. Rates are over the last 1 s of
+load (`--skip 1000`), once credits have started; raw: `results/regions_cross_n.json`.
+
+| n | KB / node / s, f = 0 | KB / node / s, f = 0.5 | transfer: credit durable p50 | transfer: credit settled p50 / p99 |
+|---:|---:|---:|---:|---:|
+| 10 | 13.0 | 19.6 | 655 ms | 1,210 / 1,641 ms |
+| 20 | 13.3 | 19.4 | 654 ms | 1,202 / 1,608 ms |
+| 40 | 13.3 | 19.6 | 655 ms | 1,218 / 1,625 ms |
+| 80 | 13.2 | 19.8 | 641 ms | 1,180 / 1,581 ms |
+| 160 | 13.4 | 20.0 | 644 ms | 1,187 / 1,618 ms |
+
+A single seed showed f = 0.5 cost creeping up with n (17.2 to 20.4 KB/s from 10 to 80 nodes). It
+was noise: a small cluster has only about 100 writes in the 1 s window (sd 1.7 KB/s at 10 nodes).
+
+**Cost grows linearly in f** (40 nodes, r = 9, one seed; raw: `results/regions_cross.json`):
+
+| f | sweep KB / node / s | adverts KB / node / s |
+|---:|---:|---:|
+| 0 | 13.1 | 79.9 |
+| 0.1 | 15.1 | 82.5 |
+| 0.25 | 17.3 | 86.6 |
+| 0.5 | 18.8 | 92.0 |
+| 1.0 | 25.5 | 101.8 |
+
+- **A transfer costs one extra write plus two small messages.** The credit is an ordinary write
+  in the destination region, so writes per node become λ(1 + f): event bytes rise 7.7 to 15.8 KB/s
+  from f = 0 to 1, and link bytes rise with them. The transfer message and its ack add 0.4 KB/s at
+  f = 0.5, whatever the distance. Nothing a transfer does depends on n or on how far apart the
+  regions are, so total cost stays N log N.
+- **A transfer takes two settles.** The credit is durable at the destination about 650 ms after
+  the debit was submitted (the debit's settle plus one hop) and settled there after about 1.2 s.
+  Settle time inside regions is unchanged (about 640 ms).
+
+**What this does not cover.**
+- **Operations that need several regions at once,** such as a condition on two accounts in
+  different regions, or an invariant across them. These need real coordination (escrow or
+  two-phase commit). Not built.
+- **Global reads.** A total over all accounts read mid-run misses the money in flight. A
+  consistent snapshot has to count the transfers sent but not yet credited (Chandy–Lamport's
+  channel state) (step 3).
+- **Failure of the debit's author.** Only the replica that wrote the debit sends the credit; if
+  it dies after folding, the credit is never sent. Every replica of the source region folds the
+  debit, so any of them could send it after a timeout, and the destination's dedupe already makes
+  that safe. Not built; failures are not modelled here.
+- **Memory for dedupe.** The receiving replica remembers every transfer it has credited. A real
+  node could forget one once the source region has folded past the ack.
+
 ## 11. v0.2 replica against Raft under chaos (20 nodes, 1000 ops/s)
 
 `python -m rfsa_sim.benchmarks.jitter_test --nodes 20 --scenarios calm chaos severe --systems raft dag --markdown`
