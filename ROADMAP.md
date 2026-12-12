@@ -30,8 +30,8 @@ in `contract_golden.json`, and the sizes include that work.
 | 3 | Departed nodes never leave `peers` | **done**: `--retire MS` | S–M | yes |
 | 7 | Answers can change | **done**: `status`, `final()`, feed notices | M | yes |
 | 1 | No encryption | **done**: deployment guide (WireGuard), replays checked; native encryption later | S now | no |
-| 4 | Never run on real hardware | **fix now**: soak test, the milestone's exit gate | L | yes (it is the gate) |
-| 5 | Latency misses its target | **measure in the soak**, tune only if it misses there | S–M | no |
+| 4 | Never run on real hardware | **harness done**, dry run clean; 72-hour runs on real machines to do | L | yes (it is the gate) |
+| 5 | Latency misses its target | **done**: 369 ms p99 to final at 5% LAN loss | S–M | no |
 | 6 | All-to-all scaling | **later**: gossip when the target grows past about 20 nodes | L | no |
 
 Items 8, 2, 3 and 7 land before the soak test starts, so the soak tests the code that will ship.
@@ -147,12 +147,21 @@ member who voted otherwise, and fewer than a quorum of members are left to vote 
   again in id order, 3 adverts apart. Contract scenarios `two-rejoin` and `rejoin-own-vote` cover
   both paths in the Rust port.
 
+**Found by the 5-node soak, fixed: two nodes cut off together.** Their last messages arrive a
+little apart, so for a moment only one is past `--evict`. Members voted that one out alone, a
+change that needs the other's vote, which never came. Membership, and with it finality, stopped
+until the cut healed: on 19–25 of 40 seeds in the simulator. A member now waits while another
+member is quiet (silent for a quarter of `--evict`), and votes out both once both are silent; it
+seconds an eviction only if no quiet member is left to vote. Contract scenario `split-two` and
+`test_two_nodes_cut_off_together_are_both_voted_out` cover it. It also clears 3 of the 5 seeds
+below that used to hang.
+
 **Still open: a member dies mid-vote.** It dies after every other member has voted for a change
 that needs its vote, so the epoch can't be shown dead. The dead member may even have decided that
 change before dying, so the survivors can't safely move on by any rule that only looks at the
 votes cast. Membership then stops changing; writes and finality keep working, unless the dead
-node's own events are what's waiting. `test_membership_races.py` xfails exactly this case (5 of 20
-seeds, with a death in the middle of heavy churn).
+node's own events are what's waiting. `test_membership_races.py` xfails exactly this case (2 of 20
+seeds, with a death in the middle of heavy churn; 5 before the fix above).
 
 The fix is a quorum-based membership protocol, Paxos-style: the proposer fixes the change,
 including each evicted node's cut, and a quorum decides it. That replaces the all-members rule.
@@ -237,63 +246,111 @@ pattern `KK`, one static key per node) over the existing UDP and TCP paths. It w
 shared cluster key with per-node keys and add replay protection. Size M–L, including key
 distribution and rotation.
 
-## 4. Never run on real hardware (soak test, the exit gate)
+## 4. Never run on real hardware (harness done; the real runs are still to do)
 
-**Setup.**
-- **Hosts:** 3 nodes for the first runs, then 5. Separate physical machines or VMs on separate
-  hosts. One more machine runs the load driver and checker, outside the cluster.
-- **Network:** a real LAN, with WireGuard between the hosts as in item 1, so the soak tests the
-  deployment the README will recommend.
-- **Build:** release, `--evict` and `--key-file` on, the bank application. A second run uses `kv`.
-- **Load:** a steady 50–200 writes/s across all nodes, `withdraw_if` mixed in, with hourly bursts
-  to the throughput limit.
-- **Length:** 72 hours per run.
+**Done: `tests/soak.py`.** It runs a cluster on 3–5 hosts from a JSON config over SSH, reaching each
+daemon's socket through `ssh -L` (the client now takes `tcp:HOST:PORT`).
+- **Load:** deposits to a checked account, plus `withdraw_if` on two others.
+- **Faults, each logged with a timestamp:** loss of 1, 5, 10 and 15% (netem on the tunnel
+  interface); one node partitioned and, with 5 nodes, a 2–3 split (iptables); `kill -9` and
+  restart; `SIGSTOP`; a clock step of ±30 s; a full data disk; one node replaced for good (retired,
+  then a fresh one joins at its address); a reboot behind `--reboot`. Faults are held for 30–90 s.
+- **Checks after every fault:**
+  - all checkpoints equal;
+  - every acknowledged write final or voided, none lost outside the documented `kill -9` window;
+  - the checked account equal to the deposits that took effect;
+  - no checkpoint ever going back (sampled every second);
+  - RSS, open files, `state.json` size, and time to final from each daemon's own notice.
+- **Local mode:** `--local N` runs the same schedule on one Linux machine, in a private network
+  namespace. Partitions use the daemons' `block` command; clock, disk and reboot are skipped.
+- **Without root** (`"root": false`, or `--slurm`): partitions use `block` and loss the daemons'
+  `loss` command (each drops that fraction of incoming peer messages); clock, disk and reboot are
+  skipped. `--slurm` runs one daemon per node of a SLURM job, the driver on the first, data in each
+  node's `/tmp`; `tests/soak_slurm.sh` is the job script (`compute-long`, 7-day limit, on JARVIS).
 
-**Faults** (a scripted schedule, one at a time with calm periods between, every one logged with a
-timestamp):
+**Dry run** (RESULTS.md section 15), re-run after the review's fixes: 4 fault cycles (39 checks), 0
+failed checks, 0 lost writes, flat RSS.
 
-| Fault | How |
-|---|---|
-| loss, delay, reordering | `tc netem` on each host's WireGuard interface: 1%, 5%, then 10% and 15% loss for comparison with RESULTS.md |
-| partition | `nft` drop rules: one node isolated; a 2–3 split on 5 nodes |
-| crash and restart | `kill -9`, restart from the same `--data` |
-| pause | `SIGSTOP` for 5–60 s, then `SIGCONT` (RESULTS.md says this isn't tested on real processes) |
-| reboot | power-cycle a host |
-| clock | step the clock ±30 s, and slew with `adjtimex` |
-| disk full | fill the data volume, then free it |
-| replacement | remove one node for good, retire it (item 3), join a fresh one |
-| join during evict | join a node while another is being evicted (item 2) |
+**What the dry runs fixed:** a restarted node took final answers back. It lost its folding progress
+since the last `state.json`. Fold markers in the event log fix it, with a daemon test.
 
-**Checker** (runs continuously):
-- every acknowledged write is recorded with its id; after each calm period, every one that is not
-  voided is in every node's checkpoint;
-- every node's checkpoint only ever moves forward (sampled each second);
-- all nodes report the same state once the network is calm;
-- RSS, open files, `state.json` size and per-node bandwidth stay flat over the run;
-- latency: tentative ack, durable and final, as p50/p99 at each loss level.
+**What an independent review found, fixed:**
+- **The `kill -9` fault couldn't see the bug the fold markers fix.** The node was always down past
+  `--evict`, so it came back by snapshot, which hid what its own disk had lost. There are now two
+  `kill -9` faults: one back within `--evict`, after which the restarted node's checkpoint and the
+  answers it last gave as final are checked straight away, and the long one. Against the daemon
+  from before the fold markers, the quick one fails, as it should.
+- **Failed disk writes could still take a final answer back, or diverge a node.** With its log
+  unwritable, a node kept folding and told clients "final"; and after a snapshot it couldn't save,
+  replaying its old log's fold markers folded the wrong history. Now a node with an unwritable log
+  neither advertises nor folds, and one whose fold marker or post-snapshot save fails stops (exit
+  status 1) before anyone hears. A node that installs a snapshot asks back in at its next advert,
+  after the save, so if it stops, its peers still count it out and send it another.
+- **A node's own write could reach its peers but not its log** (a `kill -9` before the buffer was
+  written). Restarted, it would reuse that write's seq for another one. Own events now reach the OS
+  before they are sent; a power cut can still do this (README, "Surviving crashes").
+- **Harness checks that could pass falsely:** partitions after a node was replaced named stale ids
+  (now the nodes' current ids); a fault that failed to apply went unnoticed (now a failed check);
+  the remote partition's revert deleted every iptables rule on the host (now only its own); calls
+  to a stopped node stalled the checks for seconds each (now skipped while it is down).
+- **Time to final left out the slowest writes** (`test_daemon_chaos.py` stopped at convergence,
+  before the last writes folded). It now waits for every notice; section 15's numbers are
+  re-measured.
 
-**Build the harness** by extending `tests/test_daemon_chaos.py`: its writer, checker and netem
-handling already exist for one host. What's new is running daemons over SSH and adding the fault
-schedule. Size L: about a week for the harness, then the 72-hour runs and fixing what they find.
+**First smoke run on JARVIS** (3 CPU nodes, 30 minutes): ssh between nodes, the tunnels to each
+daemon, the static binary, partitions and a replacement across nodes all worked, and every check of
+agreement passed. It found two harness bugs, now fixed: the job ran Python 3.9 (the module didn't
+load), where a lock made before the event loop starts breaks on first contention, which silently
+killed the load and checkpoint-watching tasks; and through `ssh -L` a reconnect succeeded before the restarted
+daemon listened. A harness task that dies is now a failed check, and the job script prefers
+`python3.11`. The second smoke run (Python 3.11.10, nodes c032, c035, c037) passed: two fault
+cycles, 19 checks, 0 failures, writes at every check (31–47 around the quick `kill -9`, whose hold
+is 0.6–1.5 s; about 22,600 around each replacement).
 
-**Done when:** two consecutive 72-hour runs (3 nodes, then 5) finish with zero lost non-voided
-writes, no checkpoint going backwards, every node converged after every fault, and flat RSS. The
-numbers go into RESULTS.md as section 15.
+**First 72-hour attempt on JARVIS: both runs invalid.** SLURM put the 3-node and 5-node jobs on
+shared nodes (c012–c014), and the harness found its daemons by their binary's path, which both
+jobs shared. Each job's `kill -9` killed the other's daemon on c012. The 5-node run then found:
+- **the two-node eviction hang** in item 2, now fixed. Its 2-3 split left the 3 members unable to
+  vote the 2 out, so nothing became final for the whole split;
+- **a heal that stopped at the first node that didn't answer** (the one the other job had
+  killed), so the split never healed and every later check failed;
+- **checks that took hours:** one 2 s timeout per open write on a node that wasn't answering;
+- **a crash after 23 hours:** a timed-out connect cancelled a connection's close, and closing it
+  again raised `CancelledError`, which no handler caught. Its cleanup then killed the 3-node
+  job's daemons too.
 
-## 5. Latency misses its target (measure, then decide)
+A local 5-node run then found one more harness bug: the per-second watcher and a settle check
+could both count the same write as final, so `d` looked 66 short of the deposits counted. The old
+daemon under the fixed harness checks out, so no deposit was lost.
 
-**Decision.** The 700 ms p99 at 15% loss is a soft goal. 15% loss doesn't happen on a healthy LAN.
-The soak measures p99 at 1%, 5%, 10% and 15% netem loss on real hosts.
+Now each run's daemons are matched by their data folder as well, a heal or fault reaches every
+node even if one fails, a check skips a node that doesn't answer, connections are dropped without
+waiting, one resolving pass runs at a time, and any harness task that ends early is a failed
+check. When `d` doesn't add up, the check asks every node about the deposits it counted and
+reports any that aren't final everywhere. A local 5-node soak with the split passes: 6 cycles, 57
+checks (RESULTS.md section 15).
 
-- **If p99 at 5% loss is under 700 ms:** accept and record it. The 2× p50 against Raft is part of
-  the design, which waits for frontier adverts from a majority.
-- **If not, the cheap levers come first (S each):**
-  - send a frontier advert straight after a local write instead of waiting up to `--hb` (50 ms);
-  - shorten the fetch grace under loss (RESULTS.md section 7 shows the trade);
-  - lower `--hb` on small clusters, where adverts are cheap.
+**Still to do: the real runs.** Two consecutive 72-hour runs, on 3 and then 5 machines, with
+`--retire` well above the longest fault (the harness holds faults up to 90 s). Over WireGuard with
+root, or on a SLURM cluster's CPU nodes without it (`sbatch -N 3 tests/soak_slurm.sh 72`, then
+`-N 5`; no clock, disk or reboot faults there). Their numbers go into RESULTS.md section 15.
 
-**Done when:** RESULTS.md section 15 has the real-hardware latency table, and the README states the
-p99 a deployment can expect.
+## 5. Latency misses its target (done: met on a LAN up to 5% loss)
+
+Measured on real daemons under netem (RESULTS.md section 15), with 5 nodes and a 1 ms delay:
+
+| loss | durable p99 | time to final, p99 |
+|---|---|---|
+| 5% | 40 ms | 369 ms |
+| 10% | 59 ms | 665 ms |
+| 15% | 307 ms | 1.5 s |
+
+Per this item's rule, that's accepted and recorded, since p99 at 5% loss is under 700 ms. The
+README now states what to expect.
+
+The cheap levers stay unused: advertise right after a local write, and a shorter `--hb`. They
+would cut time to final on lossier links, and are worth trying if the real soak shows a site with
+loss above 5%.
 
 ## 6. All-to-all scaling (later)
 
@@ -333,6 +390,7 @@ None of these matters at 3–7 nodes with rare membership changes and small appl
 - [x] 3: retire departed nodes (`--retire`); `retire` scenario
 - [x] 7: `status`, change and final events, client `final()`
 - [x] 1: README "Deploying" section (WireGuard, what HMAC covers, replays)
-- [ ] 4: soak harness; two clean 72-hour runs; RESULTS.md section 15
-- [ ] 5: real-hardware latency recorded; tuned only if p99 at 5% loss is over 700 ms
+- [x] 4: soak harness, local dry run clean (RESULTS.md section 15)
+- [ ] 4: two clean 72-hour runs on real machines
+- [x] 5: latency recorded (netem on real daemons); p99 at 5% loss under 700 ms, no tuning needed
 - [ ] README "Current limitations" rewritten against the result

@@ -35,8 +35,9 @@
             past the cut (the lowest seq its voters had seen) become no-ops everywhere, and
             stability stops waiting for it. Until then nothing a pending vote hasn't seen is folded
   rejoin    a member that hears from an evicted node sends it a snapshot of its state. The node
-            installs it and votes itself back in; members second that vote, and until the decision
-            the server and the seconders keep holding events for it. A node that has folded further
+            installs it and, at its next advert (a daemon saves it first), votes itself back in;
+            members second that vote, and until the decision the server and the seconders keep
+            holding events for it. A node that has folded further
             than the snapshot keeps its own checkpoint, so a checkpoint never goes backwards, and
             events it held that the snapshot lacks are offered again after it installs (it may have
             advertised them, and peers may have folded them on the strength of that): others', and
@@ -61,7 +62,9 @@
             nodes asking back in ask again in id order, DEFER adverts apart.
             Seconding comes first: a member seconds an open admission or return unless a member it
             needs has been quiet for QUIET * t_evict (its vote may never come), and an eviction of
-            nodes it also finds silent. Failing that, it votes out the members silent for t_evict,
+            nodes it also finds silent that leaves no quiet member. Failing that, once no member is
+            quiet without being silent for t_evict, it votes out the silent ones together (two nodes
+            lost at once: voting out one alone would need the other's vote, which never comes);
             or, if an open vote would evict a member it still hears, votes for no change: else that
             vote stays open, and holds back the folding of that member's events, for good.
             The sponsor admits no one while a member is quiet or another vote is open: evictions
@@ -229,8 +232,12 @@ class Node:
 
     def check_members(self):
         """Second an open change if this node agrees; otherwise vote out peers silent for longer
-        than t_evict, if enough members remain to decide it; otherwise, if an open vote would
-        evict a member this node still hears, vote for no change, so the epoch can end."""
+        than t_evict, if enough members remain to decide it and no other member has gone quiet;
+        otherwise, if an open vote would evict a member this node still hears, vote for no change,
+        so the epoch can end.
+
+        A quiet member is likely cut off too (two nodes lost at once): voting before it is silent
+        long enough to go with the rest leaves a change that needs its vote, which never comes."""
         if self.cl.t_evict is None or self.my_vote is not None or self.i in self.out:
             return
         self.tally()
@@ -238,7 +245,8 @@ class Node:
             return
         out = self.out | self.silent()
         mem = self.members()
-        if out != self.out and not self.defer and len([j for j in mem if j not in out]) >= quorum(len(mem)):
+        if (out != self.out and not self.defer and self.silent(QUIET) <= out
+                and len([j for j in mem if j not in out]) >= quorum(len(mem))):
             self.vote(out)
             return
         t, retire = self.cl.sim.t, self.retirable()
@@ -280,13 +288,15 @@ class Node:
                 self.die(keys, mem)
                 continue
             # second: a peer asking back in or the sponsor's admission, unless a member they need has
-            # gone quiet (its vote may never come); an eviction this node agrees with; a retirement
+            # gone quiet (its vote may never come); an eviction this node agrees with that leaves no
+            # quiet member to vote; a retirement
             evict, quiet, none = self.out | self.silent(), self.silent(QUIET), frozenset()
             back = next((v for v in sorted(keys) if (v in self.out and keys[v] == (frozenset(self.out - {v}), (), none)
                                                      or v in mem and keys[v][1] and keys[v][0] == self.out
                                                      and not keys[v][2])
                          and not quiet
                          or v in mem and keys[v][1:] == ((), none) and self.out < keys[v][0] <= evict
+                         and quiet <= keys[v][0]
                          or v in mem and keys[v][:2] == (self.out, ()) and keys[v][2] and keys[v][2] <= self.retirable()),
                         None)
             if back is not None and self.my_vote is None and self.i not in self.out:
@@ -414,17 +424,19 @@ class Node:
 
     def on_snapshot(self, snap):
         """Joining: start from a member's state. Evicted: replace local state with a member's, then
-        vote this node back in."""
+        vote this node back in at its next advert (a daemon saves the snapshot first: once members
+        count it back in, they will not send it another)."""
         if self.i is None:
             if self.addr in snap["peers"]:
                 self.i = snap["peers"].index(self.addr)
                 self.install(snap)
             return
-        if self.i not in snap["out"] or snap["epoch"] < self.epoch or (self.i in self.out and self.my_vote is not None):
+        if (self.i not in snap["out"] or snap["epoch"] < self.epoch
+                or self.i in self.out and (self.my_vote is not None or self.reask)):  # asking already
             return
         self.install(snap)
         if self.my_vote is None:  # else the snapshot holds this node's vote for its epoch already
-            self.vote(self.out - {self.i})
+            self.reask = True
 
     def install(self, snap):
         """Take a member's state. Events this node held that the snapshot lacks are offered again

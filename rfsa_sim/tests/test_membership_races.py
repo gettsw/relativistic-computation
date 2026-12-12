@@ -108,6 +108,27 @@ def test_two_nodes_asking_back_in_at_once_both_get_back():
     assert cl.stats["dead_epochs"] < 10
 
 
+@pytest.mark.parametrize("seed", range(12))
+def test_two_nodes_cut_off_together_are_both_voted_out(seed):
+    """Nodes 0 and 1 lose the rest at once, for good, as in the 5-node soak's 2-3 split. Their last
+    messages arrive at slightly different times, so for a moment only one is past t_evict. Members
+    used to vote that one out alone, a change that needs the other's vote, which never came; half
+    the seeds stalled membership, and with it finality, until the cut healed."""
+    rng = random.Random(seed)
+    sim = Sim()
+    net = Transport(sim, random.Random(seed), base=1, jitter=2, loss=0.0)
+    t_cut = 2000 + rng.uniform(0, 100)
+    net.cut = lambda s, d: sim.t >= t_cut and (s < 2) != (d < 2)
+    cl = Cluster(5, sim, net, BankLedger({"a": 100}), fetch_after=10, rtx=200, t_evict=600)
+    cl.start(50, [(i, 25 + i) for i in range(5)])
+    for t in range(5, 6000, 20):
+        sim.at(t, lambda: rng.choice(cl.nodes[2:] if sim.t >= t_cut else cl.nodes).emit({"op": "deposit", "acct": "a", "amt": 1}))
+    sim.run(8000)
+    rest = cl.nodes[2:]
+    assert all(nd.out == {0, 1} for nd in rest), [(nd.epoch, sorted(nd.out)) for nd in rest]
+    assert all(not nd.ledger.live for nd in rest), "writes on the majority side never became final"
+
+
 def test_a_snapshot_does_not_drop_the_nodes_own_votes():
     """With jitter, node 4 votes in an epoch that a member has already decided, and installs that
     member's snapshot, sent before the vote existed. It used to drop the vote; peers had folded

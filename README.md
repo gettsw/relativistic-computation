@@ -182,9 +182,13 @@ hardware.
 
 | Clients at once | Writes per second (Windows / Linux) | Typical time per write (median) | Slow writes (99th percentile) |
 |---:|---:|---:|---:|
-| 1 | 31,227 / 16,988 | 0.025 / 0.047 ms | 0.085 / 0.137 ms |
-| 10 | 77,029 / 63,567 | 0.108 / 0.124 ms | 0.226 / 0.460 ms |
-| 50 | 86,609 / 79,849 | 0.497 / 0.482 ms | 3.6 / 5.8 ms |
+| 1 | 26,815 / 12,241 | 0.028 / 0.049 ms | 0.088 / 0.162 ms |
+| 10 | 58,838 / 48,373 | 0.133 / 0.129 ms | 0.273 / 0.412 ms |
+| 50 | 63,666 / 64,663 | 0.640 / 0.477 ms | 7.9 / 13.0 ms |
+
+Each write is handed to the operating system before it goes to the other computers (see
+[Surviving crashes](#surviving-crashes)). That costs 14–26% of these numbers, against an earlier
+build that didn't.
 
 | Healing a split between 3 computers, 10 tries | fastest | median | slowest |
 |---|---:|---:|---:|
@@ -200,6 +204,10 @@ hardware.
 - Everything ran on one computer, so there was no real network delay. Across real networks the
   numbers will be slower.
 
+**On a lossy LAN** (5 computers, 1 ms delay, simulated packet loss; RESULTS.md section 15), a write
+is on a majority within 40 ms (99th percentile) at 5% loss, and final (`final()` returns) within
+369 ms. At 10% and 15% loss, final takes up to 0.7 s and 1.5 s.
+
 ## Surviving crashes
 
 Every event is also appended to a log file on disk. Before each 50 ms note-trade, the computer
@@ -210,6 +218,15 @@ Every 30 seconds it also saves a full checkpoint and starts the log fresh.
 
 A write can only be lost if its computer crashes within about 50 ms of accepting it **and** no
 other computer had received it yet.
+
+A computer hands each of its own writes to the operating system before sending it to the others,
+so killing its process can't make it forget a write they have. A power cut or kernel crash can:
+the last 50 ms of writes may have reached the others but not its disk. After one, wipe that
+computer's `--data` folder and bring it back with `--join`, as a new computer.
+
+If its disk fails (full, or an I/O error), a computer stops trading notes and filing events away
+until a checkpoint succeeds again. If a write that a final answer or a received snapshot depends on
+fails, it stops (exit status 1) before anyone hears that answer. Restart it once the disk is fixed.
 
 ## Current limitations (v0.1)
 
@@ -227,7 +244,8 @@ other computer had received it yet.
   free again: the same machine, or another at that address, comes back with `--join` as a new
   computer. A computer that loses its `--data` folder must come back that way too. If members vote for different changes in the same
   round (one to add a computer while another removes a silent one), the round is abandoned once
-  no change can win it, and they vote again, removals first. One case still hangs: a computer
+  no change can win it, and they vote again, removals first. Computers lost together are voted
+  out together: members wait until all of them are silent. One case still hangs: a computer
   dies after every other member has voted for a change that also needs its vote (it may have
   decided that change before dying). Membership changes then stop; writes keep working.
 - **Computers prove membership with a shared key, but traffic is not encrypted.** Every message

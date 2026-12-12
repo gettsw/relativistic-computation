@@ -80,6 +80,95 @@ fn checkpoint_survives_a_crash() {
     assert_eq!(mode(&state), 0o600);
 }
 
+/// What was final stays final across a crash: killed between checkpoints, right after its writes
+/// folded, a node restarts with the same checkpoint and the same final answers, alone (its peers
+/// down too, so nothing could fold again).
+#[test]
+fn final_answers_survive_a_crash_before_the_next_checkpoint() {
+    let (peers, dirs) = setup("final", 2);
+    let mut ds: Vec<Daemon> = (0..2).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
+    let ids: Vec<String> = (0..20).map(|k| ds[k % 2].write("deposit", "a", 1)).collect();
+    let t0 = Instant::now();
+    while ds[0].status(&ids[19])["stage"] != "final" {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never final");
+        sleep(Duration::from_millis(5));
+    }
+    let checkpoint = ds[0].state()["checkpoint"].clone();
+    for d in &mut ds {
+        d.child.kill().unwrap(); // no shutdown, no checkpoint (the default is every 30 s)
+        d.child.wait().unwrap();
+    }
+    let mut r = Daemon::spawn(0, &peers, &dirs[0], &[]);
+    assert_eq!(r.state()["checkpoint"], checkpoint);
+    assert_eq!(r.status(&ids[19]), json!({"stage": "final", "applied": true}));
+    r.shutdown();
+}
+
+/// A node sent a snapshot must save it at once: its event log no longer matches. If that save
+/// fails, it stops before anyone hears of the snapshot's answers (replaying the log's fold markers
+/// over the old state would fold the wrong history); restarted with the disk fixed, it rejoins.
+#[test]
+fn a_node_that_cannot_save_a_snapshot_stops() {
+    let (peers, dirs) = setup("savefail", 3);
+    let flags = ["--evict", "300"];
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &flags)).collect();
+    ds[0].block(&[2]);
+    ds[1].block(&[2]);
+    ds[2].block(&[0, 1]);
+    ds[0].write("deposit", "a", 5);
+    let t0 = Instant::now();
+    while ds[0].state()["out"] != json!([2]) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "node 2 never voted out");
+        sleep(Duration::from_millis(10));
+    }
+    let tmp = dirs[2].join("state.json.tmp");
+    std::fs::create_dir(&tmp).unwrap(); // every save of node 2 now fails
+    for d in &mut ds {
+        d.block(&[]);
+    }
+    let t0 = Instant::now();
+    let exit = loop {
+        if let Some(s) = ds[2].child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "node 2 kept running");
+        sleep(Duration::from_millis(10));
+    };
+    assert_eq!(exit.code(), Some(1));
+    std::fs::remove_dir(&tmp).unwrap();
+    ds[2] = Daemon::spawn(2, &peers, &dirs[2], &flags);
+    let t0 = Instant::now();
+    loop {
+        let s: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
+        if s.iter().all(|x| x["out"] == json!([]) && x["checkpoint"] == json!({"a": 105, "b": 100})) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "never rejoined: {s:#?}");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// The loss command drops incoming peer messages (the soak test's packet loss where it can't use
+/// netem): at rate 1 a node hears nothing; under 30% loss on every node the cluster still converges.
+#[test]
+fn injected_loss_drops_incoming_messages() {
+    let (peers, dirs) = setup("loss", 3);
+    let mut ds: Vec<Daemon> = (0..3).map(|i| Daemon::spawn(i, &peers, &dirs[i], &[])).collect();
+    assert!(ds[0].loss(1.5)["error"].is_string());
+    ds[2].loss(1.0);
+    ds[0].write("deposit", "a", 5);
+    sleep(Duration::from_millis(300));
+    assert_eq!(ds[2].state()["delivered"], json!(0), "a dropped message got through");
+    for d in &mut ds {
+        assert_eq!(d.loss(0.3), json!({"ok": true}));
+    }
+    for k in 0..30 {
+        ds[k % 3].write("deposit", "b", 1);
+    }
+    converge(&mut ds, 31, Duration::from_secs(5));
+    assert_eq!(ds[1].state()["state"], json!({"a": 105, "b": 130}));
+}
+
 /// A node that crashes long before its next checkpoint, after its peer has already folded (filed
 /// away) events the node never saved, must still catch up when it restarts.
 #[test]

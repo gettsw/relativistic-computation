@@ -374,6 +374,29 @@ impl<S: StateMachine> Node<S> {
         }
     }
 
+    /// Replay a fold marker from the event log after a restart: fold, in canonical order, the
+    /// unstable entries up to `upto`. They were stable when first folded, and stability holds once
+    /// reached; gone ones are skipped, as compaction skips them.
+    pub fn refold(&mut self, upto: &Key, cx: &mut Ctx) {
+        for (h, author, eid) in self.ledger.sorted_live() {
+            if (h, author, &eid) > (upto.0, upto.1, &upto.2) {
+                break;
+            }
+            let seq = self.store[&eid].1.seq;
+            if self.gone(author, seq) {
+                continue;
+            }
+            self.ledger.fold(&eid);
+            let f = self.fseq.entry(author).or_default();
+            *f = (*f).max(seq);
+            for k in &mut self.known {
+                k.remove(&eid);
+            }
+            self.store.remove(&eid);
+        }
+        cx.stats.inc("refolds", 1);
+    }
+
     // --- sending
     pub fn emit(&mut self, payload: Value, cx: &mut Ctx) -> String {
         self.seq += 1;
@@ -425,8 +448,10 @@ impl<S: StateMachine> Node<S> {
     }
 
     /// Second an open change if this node agrees; otherwise vote out peers silent for longer than
-    /// t_evict, if enough members remain to decide it; otherwise, if an open vote would evict a
-    /// member this node still hears, vote for no change.
+    /// t_evict, if enough members remain to decide it and no other member has gone quiet;
+    /// otherwise, if an open vote would evict a member this node still hears, vote for no change.
+    /// A quiet member is likely cut off too (two nodes lost at once): voting before it is silent
+    /// long enough to go with the rest leaves a change that needs its vote, which never comes.
     fn check_members(&mut self, cx: &mut Ctx) {
         if cx.t_evict.is_none() || self.my_vote.is_some() || self.out.contains(&self.i) {
             return;
@@ -438,7 +463,11 @@ impl<S: StateMachine> Node<S> {
         let mut out = self.out.clone();
         out.extend(self.silent(1.0, cx));
         let mem = self.members();
-        if out != self.out && self.defer == 0 && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len()) {
+        if out != self.out
+            && self.defer == 0
+            && self.silent(QUIET, cx).is_subset(&out)
+            && mem.iter().filter(|j| !out.contains(j)).count() >= quorum(mem.len())
+        {
             return self.vote((out, vec![], BTreeSet::new()), cx);
         }
         if let Some(t_retire) = cx.t_retire.filter(|_| self.defer == 0 && !self.others_voted()) {
@@ -502,19 +531,19 @@ impl<S: StateMachine> Node<S> {
                 continue;
             }
             // second: a peer asking back in or the sponsor's admission, unless a member they need
-            // has gone quiet (its vote may never come); an eviction this node agrees with; a
-            // retirement
+            // has gone quiet (its vote may never come); an eviction this node agrees with that
+            // leaves no quiet member to vote; a retirement
             let mut evict = self.out.clone();
             evict.extend(self.silent(1.0, cx));
-            let quiet = !self.silent(QUIET, cx).is_empty();
+            let quiet = self.silent(QUIET, cx);
             let retirable = self.retirable();
             let back = keys.iter().find(|(v, k)| {
                 let mut rest = self.out.clone();
                 rest.remove(v);
                 let plain = k.1.is_empty() && k.2.is_empty();
                 (self.out.contains(v) && k.0 == rest && plain || mem.contains(v) && !k.1.is_empty() && k.0 == self.out && k.2.is_empty())
-                    && !quiet
-                    || mem.contains(v) && plain && self.out.is_subset(&k.0) && self.out != k.0 && k.0.is_subset(&evict)
+                    && quiet.is_empty()
+                    || mem.contains(v) && plain && self.out.is_subset(&k.0) && self.out != k.0 && k.0.is_subset(&evict) && quiet.is_subset(&k.0)
                     || mem.contains(v) && k.0 == self.out && k.1.is_empty() && !k.2.is_empty() && k.2.is_subset(&retirable)
             });
             if let Some((_, k)) = back.filter(|_| self.my_vote.is_none() && !self.out.contains(&self.i)) {
@@ -705,7 +734,8 @@ impl<S: StateMachine> Node<S> {
     }
 
     /// Joining: start from a member's state. Evicted: replace local state with a member's, then
-    /// vote this node back in.
+    /// vote this node back in at its next advert (the daemon saves the snapshot first: once members
+    /// count it back in, they will not send it another).
     fn on_snapshot(&mut self, snap: Snapshot, cx: &mut Ctx) {
         if self.joining.is_some() {
             if let Some(i) = snap.peers.iter().position(|p| *p == self.addr) {
@@ -717,14 +747,13 @@ impl<S: StateMachine> Node<S> {
         }
         if !snap.out.contains(&self.i)
             || snap.epoch < self.epoch
-            || (self.out.contains(&self.i) && self.my_vote.is_some())
+            || (self.out.contains(&self.i) && (self.my_vote.is_some() || self.reask)) // asking already
             || !self.install(snap, cx)
             || self.my_vote.is_some() // the snapshot holds this node's vote for its epoch already
         {
             return;
         }
-        let back = self.out.iter().copied().filter(|&j| j != self.i).collect();
-        self.vote((back, vec![], BTreeSet::new()), cx);
+        self.reask = true; // at the next advert: the daemon saves the snapshot first
     }
 
     /// False, changing nothing, if the application can't restore the snapshot's state. Events

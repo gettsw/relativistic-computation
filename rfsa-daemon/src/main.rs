@@ -34,12 +34,16 @@
 //!                                        "applied": bool (null for a vote)}: what became of a
 //!                                        write. "final" is kept for the last 10,000 folded
 //!   {"cmd":"block","peers":[2]}    -> cut this node off from those peers; [] heals
+//!   {"cmd":"loss","rate":0.05}     -> drop that fraction of incoming peer datagrams; 0 heals
 //!   {"cmd":"subscribe"}            -> socket only: {"ok":true}, then {"event":{...}} per delivery,
 //!                                     {"final": id, "applied"} as each event folds, and
 //!                                     {"changed": id, "applied"} when a tentative outcome flips
 //!   {"cmd":"shutdown"}             -> same as SIGINT / SIGTERM / Ctrl-C: flush state, exit
 //! State is checkpointed to <data>/state.json every --checkpoint ms; between checkpoints every
 //! delivered event goes to <data>/events.log, on disk before each frontier advert (see wal.rs).
+//! While that log can't be written, the node neither advertises nor folds. If a write that a final
+//! answer or an installed snapshot depends on fails, the process exits with status 1 before any
+//! client hears of it; restarted, it recovers from what is on disk.
 mod ingress;
 mod wal;
 
@@ -220,8 +224,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     }
 
     let sock = Rc::new(UdpSocket::bind(cfg.listen).await?);
-    let blocked = Rc::new(RefCell::new(HashSet::new()));
-    let net = UdpNet { sock: sock.clone(), blocked: blocked.clone(), key: net::peer_key(&cfg.key) };
+    let net = UdpNet { sock: sock.clone(), blocked: Rc::default(), loss: Rc::default(), key: net::peer_key(&cfg.key) };
     let (stream_tx, mut streams) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
     if cfg.evict.is_some() || node.joining.is_some() {
         net::listen_streams(cfg.listen, stream_tx).await?;
@@ -247,14 +250,25 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     if !replay.is_empty() {
         eprintln!("rfsa-daemon: replaying {} logged events", replay.len());
     }
-    for ev in replay {
-        node.restore(ev, &mut cx);
+    for entry in replay {
+        match entry {
+            wal::Entry::Event(ev) => node.restore(ev, &mut cx),
+            wal::Entry::Folded { folded } => node.refold(&folded, &mut cx),
+        }
     }
     let log = Rc::new(RefCell::new(log));
     let hook_log = log.clone();
     let notices = events.clone();
-    cx.hook = Box::new(move |_, ev| {
-        hook_log.borrow_mut().append(ev);
+    cx.hook = Box::new(move |i, ev| {
+        let mut log = hook_log.borrow_mut();
+        log.append(ev);
+        // this node's own event goes to its peers next. If it could be lost here while they have
+        // it, a restart would reuse its seq for another event: so it reaches the OS first, or the
+        // process stops before sending it
+        if ev.author == i && !log.flush() {
+            eprintln!("rfsa-daemon: event log: can't write this node's own event; stopping");
+            std::process::exit(1);
+        }
         let _ = events.send(json!({"event": ev}).to_string()); // Err = no subscribers
     });
     cx.notice = Box::new(move |n| drop(notices.send(n.to_string())));
@@ -277,15 +291,29 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
     let mut buf = vec![0u8; 65_536];
     loop {
         while let Some(a) = cx.sim.next(now()) {
-            // an advert lets peers fold what it covers: it must not get ahead of the disk
-            if matches!(a, Action::Advertise(_)) {
+            // an advert lets peers fold what it covers, and folding tells clients their answers are
+            // final: neither may get ahead of the disk
+            if matches!(a, Action::Advertise(_) | Action::Compact(_)) {
                 if let Err(e) = log.borrow_mut().sync() {
-                    eprintln!("rfsa-daemon: event log: {e}; not advertising until a checkpoint succeeds");
+                    eprintln!("rfsa-daemon: event log: {e}; not advertising or folding until a checkpoint succeeds");
                     cx.sim.at(cx.hb, a);
                     continue;
                 }
             }
+            let compact = matches!(a, Action::Compact(_));
+            let before = compact.then(|| node.ledger.folded.clone());
             node.handle(a, &mut cx);
+            // what folded must be on disk before a client can be told it is final
+            if compact && node.ledger.folded != before.flatten() {
+                let mut log = log.borrow_mut();
+                log.folded(node.ledger.folded.as_ref().unwrap());
+                if let Err(e) = log.sync() {
+                    // nothing reaches a client until this loop yields: stop now, and a restart
+                    // re-folds from the log what it can, rather than take a "final" back
+                    eprintln!("rfsa-daemon: event log: {e}; stopping: what just folded isn't on disk");
+                    std::process::exit(1);
+                }
+            }
         }
         let wake = start + Duration::from_secs_f64(cx.sim.peek().unwrap_or(now() + 1000.0) / 1000.0);
         tokio::select! {
@@ -310,7 +338,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             line = stdin.next_line(), if stdin_open => match line {
                 Ok(Some(l)) => {
                     cx.sim.t = now();
-                    match command(&l, &mut node, &mut cx, &blocked) {
+                    match command(&l, &mut node, &mut cx, &rx) {
                         Some(reply) => println!("{reply}"),
                         None => break,
                     }
@@ -319,7 +347,7 @@ async fn run<S: StateMachine>(cfg: Config, sm: S) -> io::Result<()> {
             },
             Some((l, reply)) = reqs.recv() => {
                 cx.sim.t = now();
-                match command(&l, &mut node, &mut cx, &blocked) {
+                match command(&l, &mut node, &mut cx, &rx) {
                     Some(r) => drop(reply.send(r.to_string())), // Err = client already gone
                     None => break,
                 }
@@ -348,10 +376,13 @@ fn on_peer<S: StateMachine>(
 ) {
     let snapshot = matches!(msg, Msg::Snapshot(_));
     node.on_msg(src, msg, cx);
-    // an installed snapshot replaces the node: the event log no longer matches it
+    // an installed snapshot replaces the node: the event log no longer matches it, so it must be
+    // checkpointed now. If that fails, stop before anything is sent: replaying this log over the
+    // old state.json is still exact, but its fold markers would apply to the wrong history
     if snapshot {
         if let Err(e) = checkpoint_now(node, state, &mut log.borrow_mut()) {
-            eprintln!("rfsa-daemon: checkpoint: {e}");
+            eprintln!("rfsa-daemon: checkpoint after a snapshot: {e}; stopping");
+            std::process::exit(1);
         }
     }
 }
@@ -373,7 +404,7 @@ fn command<S: StateMachine>(
     line: &str,
     node: &mut Node<S>,
     cx: &mut Ctx,
-    blocked: &RefCell<HashSet<String>>,
+    net: &UdpNet,
 ) -> Option<Value> {
     let Ok(c) = serde_json::from_str::<Value>(line) else {
         return Some(json!({"error": "not JSON"}));
@@ -398,10 +429,17 @@ fn command<S: StateMachine>(
         }
         Some("block") => match serde_json::from_value::<HashSet<usize>>(c["peers"].clone()) {
             Ok(p) if p.iter().all(|&j| j < node.peers.len()) => {
-                *blocked.borrow_mut() = p.into_iter().map(|j| node.peers[j].clone()).collect();
+                *net.blocked.borrow_mut() = p.into_iter().map(|j| node.peers[j].clone()).collect();
                 json!({"ok": true})
             }
             _ => json!({"error": "peers must be a list of node ids"}),
+        },
+        Some("loss") => match c["rate"].as_f64() {
+            Some(r) if (0.0..=1.0).contains(&r) => {
+                net.loss.set(r);
+                json!({"ok": true})
+            }
+            _ => json!({"error": "rate must be a number from 0 to 1"}),
         },
         Some("shutdown") => return None,
         _ => json!({"error": "unknown cmd"}),

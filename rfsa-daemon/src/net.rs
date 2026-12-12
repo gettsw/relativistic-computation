@@ -6,8 +6,10 @@
 //! sender's address and the JSON, then the JSON. Anything without a valid tag is dropped before it
 //! is parsed, so only key holders can talk to a node, and a member's message can't be passed off
 //! as another's. Not encrypted, and a captured message can be replayed (see README, limits).
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -62,6 +64,7 @@ fn open<'a>(key: &PeerKey, from: &str, buf: &'a [u8]) -> Option<&'a [u8]> {
 pub struct UdpNet {
     pub sock: Rc<UdpSocket>,
     pub blocked: Rc<RefCell<HashSet<String>>>, // partitioned-off peer addresses: nothing sent or accepted
+    pub loss: Rc<Cell<f64>>,                   // fraction of incoming datagrams dropped (tests)
     pub key: PeerKey,
 }
 
@@ -87,12 +90,14 @@ impl UdpNet {
     }
 
     /// The sender's id (None if it isn't a member, as far as `node` knows) and the message, or None
-    /// if it is from a blocked peer, isn't sealed with the cluster key for `from`, is malformed, carries an event whose id doesn't check out or whose
+    /// if it is from a blocked peer or lost to `loss`, isn't sealed with the cluster key for `from`, is malformed, carries an event whose id doesn't check out or whose
     /// payload is neither a vote nor an operation of `S`, or comes from a stranger and is anything
     /// but a hello (or a snapshot, while joining).
     pub fn decode<S: StateMachine>(&self, buf: &[u8], from: SocketAddr, node: &Node<S>) -> Option<(Option<usize>, Msg)> {
         let from = from.to_string();
-        if self.blocked.borrow().contains(&from) {
+        // RandomState is keyed afresh on every call: a uniform draw without a rand crate
+        let lost = self.loss.get() > 0.0 && (RandomState::new().hash_one(()) as f64) < self.loss.get() * u64::MAX as f64;
+        if lost || self.blocked.borrow().contains(&from) {
             return None;
         }
         let buf = open(&self.key, &from, buf)?;
@@ -200,7 +205,7 @@ mod tests {
         listen_streams(me, tx).await.unwrap();
         let sock = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let from = sock.local_addr().unwrap().to_string();
-        let net = UdpNet { sock, blocked: Rc::default(), key: peer_key(b"0123456789abcdef") };
+        let net = UdpNet { sock, blocked: Rc::default(), loss: Rc::default(), key: peer_key(b"0123456789abcdef") };
         let ev = |k: u64| CausalEvent::new(0, k, k, vec![], serde_json::json!({"op": "deposit", "acct": "a", "amt": k}));
         let store: Vec<CausalEvent> = (1..1000).map(ev).collect();
         let snap = Snapshot {

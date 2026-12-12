@@ -20,6 +20,9 @@ class Voided(RfsaError):
 
 
 async def _open(path):
+    if path.startswith("tcp:"):  # tcp:HOST:PORT, e.g. an SSH-forwarded socket (ssh -L PORT:/path/rfsa.sock)
+        host, port = path[4:].rsplit(":", 1)
+        return await asyncio.open_connection(host, int(port), limit=2**20)
     if path.startswith("\\\\.\\pipe\\"):  # Windows named pipe: needs the default Proactor loop
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=2**20)
@@ -79,7 +82,11 @@ class Client:
 
     async def block(self, peers):
         """Partition this node from `peers` (node ids); [] heals."""
-        await self._call(cmd="block", peers=list(peers))
+        return await self._call(cmd="block", peers=list(peers))
+
+    async def loss(self, rate):
+        """Drop that fraction of incoming peer messages (testing); 0 heals."""
+        return await self._call(cmd="loss", rate=rate)
 
     async def updates(self):
         """Subscribe on a dedicated connection; returns an async iterator of update dicts.
@@ -98,6 +105,11 @@ class Client:
         self._w.write(b'{"cmd": "shutdown"}\n')
         await self._w.drain()
         await self._r.read()
+
+    def abort(self):
+        """Drop the connection now. close() waits until the daemon has read everything sent, which
+        can be never if it is paused."""
+        self._w.transport.abort()
 
     async def close(self):
         self._w.close()
