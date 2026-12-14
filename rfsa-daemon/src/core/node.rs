@@ -984,6 +984,18 @@ impl<S: StateMachine> Node<S> {
     fn deliver(&mut self, ev: CausalEvent, cx: &mut Ctx) {
         let mut work = vec![ev];
         while let Some(ev) = work.pop() {
+            // The canonical order and the fold rule rely on a child sorting above its parents
+            // (lean/RFSA/Protocol.lean); a peer's hash covers its height but not its correctness.
+            // A stored parent's height is its own; a settled one's is what the reference claims.
+            let refs = ev.refs.len() == ev.parents.len();
+            let low = ev.parents.iter().enumerate().any(|(k, p)| {
+                let h = self.store.get(p).map(|(_, e)| e.height).or(refs.then(|| ev.refs[k].2));
+                h.is_some_and(|h| h >= ev.height)
+            });
+            if low {
+                cx.stats.inc("bad_height", 1);
+                continue;
+            }
             if ev.author >= self.n {
                 // a newcomer's: the votes admitting it are ancestors, delivered in this batch but
                 // not yet tallied
@@ -1131,5 +1143,43 @@ impl<S: StateMachine> Node<S> {
             }
         }
         self.tentative = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::bank::BankLedger;
+
+    struct Drop;
+    impl Net for Drop {
+        fn send(&mut self, _: &mut Sim<Action>, _: Msg, _: Option<usize>, _: &str, _: &str, _: usize) {}
+    }
+
+    #[test]
+    fn rejects_a_child_not_above_its_parent() {
+        let mut cx = Ctx {
+            sim: Sim::default(),
+            net: Box::new(Drop),
+            stats: Stats::default(),
+            hook: Box::new(|_, _| {}),
+            notice: Box::new(|_| {}),
+            n: 2,
+            fetch_after: 1.0,
+            rtx: 1.0,
+            hb: 50.0,
+            t_evict: None,
+            t_retire: None,
+        };
+        let mut nd = Node::new(0, vec!["0".into(), "1".into()], BankLedger::default());
+        let op = json!({"op": "deposit", "acct": "a", "amt": 1});
+        let parent = nd.emit(op.clone(), &mut cx); // height 1
+        for (h, ok) in [(1, false), (2, true)] {
+            let mut ev = CausalEvent::new(1, h, h, vec![parent.clone()], op.clone());
+            ev.refs = vec![(0, 1, 1)];
+            nd.on_msg(Some(1), Msg::Event(ev.clone()), &mut cx);
+            assert_eq!(nd.store.contains_key(&ev.id), ok, "height {h}");
+        }
+        assert_eq!(cx.stats.counters["bad_height"], 1);
     }
 }

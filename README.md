@@ -219,6 +219,25 @@ Every 30 seconds it also saves a full checkpoint and starts the log fresh.
 A write can only be lost if its computer crashes within about 50 ms of accepting it **and** no
 other computer had received it yet.
 
+## What's proved
+
+[`lean/`](lean) holds machine-checked proofs, in [Lean 4](https://lean-lang.org), about a model of
+the engine with a fixed set of honest computers and a network that can delay, drop or duplicate
+messages:
+
+| Theorem | Says |
+|---|---|
+| `converge` ([Order.lean](lean/RFSA/Order.lean)) | Two computers holding the same events compute the same state, whatever order the events arrived in. |
+| `parent_before` ([Protocol.lean](lean/RFSA/Protocol.lean)) | A parent always sorts before its child. |
+| `prefix_fixed` ([Protocol.lean](lean/RFSA/Protocol.lean)) | Once every computer is known to have an event, no event can ever be sorted in front of it, so a checkpoint never has to change. |
+
+These are proofs about the model, not about the Rust code. They assume SHA-256 has no collisions,
+and that every event's height is above its parents' heights. The daemon enforces the second: it
+drops an event whose height isn't above every parent's (counted as `bad_height`). The one gap is
+a parent that has already been filed away: the daemon no longer holds it, so it takes that
+parent's height from the reference, which the hash doesn't cover. The model leaves out eviction,
+joining and crash recovery.
+
 A computer hands each of its own writes to the operating system before sending it to the others,
 so killing its process can't make it forget a write they have. A power cut or kernel crash can:
 the last 50 ms of writes may have reached the others but not its disk. After one, wipe that
@@ -427,6 +446,7 @@ interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 | [`rfsa-daemon/`](rfsa-daemon) | The Rust daemon, its tests and benchmarks |
 | [`rfsa-client/`](rfsa-client) | The Python client (no dependencies) |
 | [`rfsa_sim/`](rfsa_sim) | The Python research simulator. The daemon is checked against it byte for byte |
+| [`lean/`](lean) | Lean 4 proofs about a model of the engine (see [What's proved](#whats-proved)) |
 
 ## Checking it yourself
 
@@ -434,4 +454,5 @@ interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 python -m rfsa_sim.contract                  # the simulator still reproduces its recorded results
 cd rfsa-daemon && cargo test                 # daemon tests: simulator match, 3-computer cluster, crash recovery
 cargo test --release --test benchmark_suite -- --ignored --nocapture --test-threads 1   # the engine numbers above
+cd lean && lake build                        # check the proofs (needs elan)
 ```

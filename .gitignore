@@ -5,3 +5,4 @@ rfsa-daemon/target/
 *.egg-info/
 dist/
 build/
+lean/.lake/
