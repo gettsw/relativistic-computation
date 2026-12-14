@@ -162,10 +162,10 @@ event can ask for that event by its hash.
 
 ### Where it doesn't win
 
-- **Large clusters.** Every computer still trades notes with every other one, so the traffic
-  *each* computer handles grows roughly with the square of the number of computers. It reaches
-  1.8 MB/s per computer at 160 computers, and the design would need gossip-style messaging to go
-  much further.
+- **One large cluster.** In a single cluster every computer trades notes with every other one, so
+  the traffic *each* computer handles grows roughly with the square of the number of computers.
+  It reaches 1.8 MB/s per computer at 160 computers. The fix is not to build one large cluster:
+  split the data across many small ones (see [Scaling past one cluster](#scaling-past-one-cluster)).
 - **Metadata size.** Systems like Amazon's Dynamo attach a small fixed-size version (about 48
   bytes) to each piece of data. RFSA's parent lists grow with the cluster, and at 1,000 computers
   are estimated at about 30× that.
@@ -173,6 +173,61 @@ event can ask for that event by its hash.
   simulation (earlier version, section 4) the processing cost per write stayed flat from no
   conflicts to heavy conflicts. The cost shows up instead as answers that change, like the 0.9%
   above.
+
+## Scaling past one cluster
+
+Instead of one cluster holding everything, each account lives in a small group of computers (3–9),
+and every computer belongs to a few groups. Deposits and withdrawals on different accounts don't
+affect each other, so groups never need to agree on an order between them. A transfer between
+groups runs as two steps: the source group takes the money out, and once that is final it sends a
+deposit to the destination group, retrying until it is acknowledged. A deposit can't fail, so the
+groups never lock anything or vote together; the destination drops repeats by the transfer's id.
+
+**Simulator, groups of 3 on a ring** (RESULTS.md section 10c; 10 writes/s per computer, 3 WAN
+zones, 1% loss):
+
+| Computers | Traffic per computer | Memory per computer | Write final at all 3 copies (median / 99th pct.) |
+|---:|---:|---:|---:|
+| 10 | 7.4 KB/s | 2 KB | 247 / 417 ms |
+| 160 | 7.5 KB/s | 2 KB | 249 / 454 ms |
+| 160, one cluster (for comparison) | 3,070 KB/s | 9.5 MB | — |
+
+Cost per computer stays flat as the system grows; it depends only on the group size. Picking the
+group size for a fixed failure risk (1% of computers down, at most one in a million chance of a
+group losing its majority) gives groups of 9 up to 80 computers and 11 at 160. With transfers
+between groups making up half the writes (section 10f), traffic stays flat at about 20 KB/s per
+computer from 10 to 160 computers, a transfer is final at its destination in about 1.2 s (median),
+and in 80 checked runs every transfer was credited exactly once and only if its debit went through.
+
+**Real daemons.** The daemon now does transfers itself: a `withdraw` or `withdraw_if` with an
+`"xshard": {"to": [peer addresses], "acct": NAME}` field. Once it's final, the computer that wrote
+it sends the deposit to the other cluster over the same sealed channel, and writes the
+acknowledgement to its log, so a crash before the acknowledgement just means a resend. The
+destination drops repeats while it replays, not only when they arrive, which turned out to matter: with WAN delay and 5% loss,
+retries reached two different computers of the destination cluster and credited 53 times instead
+of 48 until that was fixed. In the paper draft's simulator runs (`experiments/sharding_experiment.py`,
+clusters of 5, 10% transfers), traffic at 80 computers was 6.7 KB/s against 590.8 KB/s for one
+cluster (88× less), and memory 8.6 KB against 2.4 MB (285× less), with total money conserved.
+
+## Final right away: CALM keys
+
+Some operations can't change anyone's answer whatever order they run in: a deposit always
+succeeds. Under the CALM theorem ("consistency as logical monotonicity"), those need no waiting.
+Start every computer with `--calm --mono-keys acct1,acct2` and those accounts accept only deposits
+(anything else is refused at the door). A deposit to them is then final the moment it arrives,
+and is filed away at once instead of waiting for every computer to report in.
+
+On 5 real daemons split 3 against 2, with 10% packet loss (`rfsa-daemon/tests/calm_sharding_proof.rs`):
+
+| | Deposits final during the split | Time to final (median / 99th pct.) | Events still waiting, peak |
+|---|---:|---:|---:|
+| normal | 0 of 50 | waits for the heal | 60 |
+| `--calm --mono-keys` | 50 of 50 | 0.142 / 2.275 ms | 30 |
+
+With `--calm` alone, deposits on ordinary accounts are reported final right away too (a deposit's
+own outcome can't flip), but they still wait in line before being filed away, because a
+withdrawal sorted before them can still change what *it* sees. Filing them early on a shared
+account gives wrong answers, and the proofs include that counterexample (see [What's proved](#whats-proved)).
 
 ## Performance of the real engine
 
@@ -230,6 +285,11 @@ messages:
 | `converge` ([Order.lean](lean/RFSA/Order.lean)) | Two computers holding the same events compute the same state, whatever order the events arrived in. |
 | `parent_before` ([Protocol.lean](lean/RFSA/Protocol.lean)) | A parent always sorts before its child. |
 | `prefix_fixed` ([Protocol.lean](lean/RFSA/Protocol.lean)) | Once every computer is known to have an event, no event can ever be sorted in front of it, so a checkpoint never has to change. |
+| `calm_early_fold_safe` ([CALM.lean](lean/RFSA/CALM.lean)) | Filing away operations that commute with everything as soon as they arrive, in any order, then replaying the rest in sorted order, gives the same state as replaying everything in sorted order. |
+| `unsafe_early_fold_diverges` ([CALM.lean](lean/RFSA/CALM.lean)) | The counterexample: filing a deposit away early on an account that also takes `withdraw_if` gives 30 where the sorted replay gives 150. |
+| `shard_projection_eq` ([Sharding.lean](lean/RFSA/Sharding.lean)) | Replaying each group's own accounts separately gives the same balances as one global replay, when groups share no accounts. |
+| `xshard_receipt_irreversible` ([Sharding.lean](lean/RFSA/Sharding.lean)) | A transfer's debit can't be undone once it is final, so sending the credit then is safe. |
+| `idempotent_credit_converges` ([Sharding.lean](lean/RFSA/Sharding.lean)) | Credits delivered more than once and in any order, with repeats dropped by transfer id, give the same balances, provided a transfer id always carries the same amount. |
 
 These are proofs about the model, not about the Rust code. They assume SHA-256 has no collisions,
 and that every event's height is above its parents' heights. The daemon enforces the second: it
@@ -247,10 +307,13 @@ If its disk fails (full, or an I/O error), a computer stops trading notes and fi
 until a checkpoint succeeds again. If a write that a final answer or a received snapshot depends on
 fails, it stops (exit status 1) before anyone hears that answer. Restart it once the disk is fixed.
 
-## Current limitations (v0.1)
+## Current limitations
 
 - **Final answers need every computer, unless you pass `--evict MS`.** Without it, if one
   computer is switched off, events stop becoming final and memory use grows until it comes back.
+  `--max-unstable N` caps that: a computer holding N events that aren't final yet refuses new
+  client writes ("busy", try again) instead of growing, while events and votes from the other
+  computers still get in.
   With it, the others vote out a computer that has been silent that long, as long as more than
   half remain, and carry on without it. The price: writes it accepted after the others last
   heard from it are dropped. It rejoins by copying a full snapshot from a peer (over TCP when
@@ -281,6 +344,11 @@ fails, it stops (exit status 1) before anyone hears that answer. Restart it once
 - **No rolling upgrades.** Each reference to an event now carries its author, sequence number and
   height beside its id, so computers on this version can't talk to earlier ones, and an earlier
   `state.json` won't load. Upgrade every computer at once, starting from empty `--data` folders.
+- **Transfers between clusters are new and partly covered.** The destination keeps every transfer
+  id it has credited, with no expiry yet. An operation that needs two clusters at once (a condition
+  on accounts in both) needs real coordination and isn't built. A total read across clusters
+  misses money still in flight. The real-daemon sharding runs went up to 18 computers, all on one
+  machine.
 - **Applications are compiled in.** The daemon runs the bank ledger or the key-value register
   (`--app`); adding one means implementing the trait in `rfsa-daemon/src/apps` and adding it to
   `--app`, not loading a plugin at run time.
@@ -431,6 +499,8 @@ pub trait StateMachine: Clone + Serialize + DeserializeOwned + 'static {
     fn check(&self, op: &Self::Operation) -> Result<(), Self::Error> { Ok(()) } // refuse a client write
     fn snapshot(&self) -> Result<Vec<u8>, Self::Error> { /* JSON by default */ }
     fn restore(&mut self, data: &[u8]) -> Result<(), Self::Error> { /* JSON by default */ }
+    // optional, for --calm and transfers between clusters (see the bank ledger in src/apps/bank.rs):
+    // is_monotonic, partition_key, xshard_target, dedup_id
 }
 ```
 
@@ -447,6 +517,11 @@ interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 | [`rfsa-client/`](rfsa-client) | The Python client (no dependencies) |
 | [`rfsa_sim/`](rfsa_sim) | The Python research simulator. The daemon is checked against it byte for byte |
 | [`lean/`](lean) | Lean 4 proofs about a model of the engine (see [What's proved](#whats-proved)) |
+| [`experiments/`](experiments) | The CALM and sharding simulator experiments behind the paper draft |
+| [`paper/`](paper) | Paper draft (`draft_v1.md`, `main.tex`, `main.pdf`) |
+
+`python -m rfsa_sim.dashboard` opens a live window running RFSA and Raft side by side, where you can
+split the network and watch both recover.
 
 ## Checking it yourself
 
@@ -454,5 +529,7 @@ interface in [`rfsa_sim/core/ledger.py`](rfsa_sim/core/ledger.py).
 python -m rfsa_sim.contract                  # the simulator still reproduces its recorded results
 cd rfsa-daemon && cargo test                 # daemon tests: simulator match, 3-computer cluster, crash recovery
 cargo test --release --test benchmark_suite -- --ignored --nocapture --test-threads 1   # the engine numbers above
+cargo test --release --test calm_sharding_proof -- --nocapture --test-threads 1   # the CALM and sharding numbers above
+python -m rfsa_sim.benchmarks.regions        # the group scaling numbers (RESULTS.md section 10c)
 cd lean && lake build                        # check the proofs (needs elan)
 ```
