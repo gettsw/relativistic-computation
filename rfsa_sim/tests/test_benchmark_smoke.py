@@ -69,3 +69,26 @@ def test_occ_retries_aborts_until_valid():
     cold = run_raft(5, CALM, workload(5, 300, 1000, 5, {f"k{i}": 0 for i in range(1000)}), 1000, 3000, seed=5, occ=True)
     assert hot["ok"] and cold["ok"]  # replicas applied the same log to the same versions
     assert "aborts=0" not in hot["extra"] and cold["lost"] == 0
+
+
+def test_chain_stability_converges_and_settles_every_write():
+    from rfsa_sim.benchmarks.regions import run
+    for stability in ("chain", "sweep"):
+        for seed in (6, 22):  # both break a version that folds on G alone (one replica's balance diverges)
+            x = run(10, 3, stability, seed)
+            assert x["converged"] and x["unsettled"] == 0
+            assert x["kb_by_kind"].get("frontier", 0) == 0  # no adverts: stability came from the links
+
+
+def test_zoned_layout_keeps_spread_and_cuts_wan_hops():
+    from rfsa_sim.benchmarks.regions import run
+    ring, zoned = run(10, 5, "sweep", 6), run(10, 5, "sweep", 6, "zoned")
+    assert zoned["converged"] and zoned["unsettled"] == 0
+    assert zoned["max_zone"] <= ring["max_zone"] and zoned["wan_hops"] < ring["wan_hops"]
+
+
+def test_cross_region_transfers_credit_exactly_the_debits_that_went_through():
+    from rfsa_sim.benchmarks.regions import run
+    x = run(10, 3, "sweep", 1, "ring", 0.5)
+    assert x["transfers"] > 0 and x["transfers_rejected"] > 0  # both the credit and the no-credit path ran
+    assert x["converged"] and x["unsettled"] == 0  # converged includes: credits == debits that went through

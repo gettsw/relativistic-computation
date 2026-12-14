@@ -129,15 +129,15 @@ class Cluster:
     """What the nodes share: event loop, transport, timing, delivery hook, counters."""
 
     def __init__(self, n, sim, net, sm, fetch_after=0.0, rtx=200.0, hook=None, t_evict=None, spares=0,
-                 t_retire=None):
+                 t_retire=None, node=None):
         """sm: the StateMachine every node starts from a copy of. spares: extra nodes, outside the
-        cluster at first, that ask node 0 to let them join."""
+        cluster at first, that ask node 0 to let them join. node: the replica class (Node)."""
         self.sim, self.net, self.fetch_after, self.rtx, self.t_evict = sim, net, fetch_after, rtx, t_evict
         self.t_retire = t_retire  # retire a node out this long (None: never)
         self.hook = hook or (lambda i, ev: None)  # hook(node index, event) on every delivery
         self.stats = defaultdict(int)
         self.stats.update(parents=[], attempts=[], fold_lag_h=[])
-        self.nodes = [Node(i, n, self, sm.clone()) for i in range(n)]
+        self.nodes = [(node or Node)(i, n, self, sm.clone()) for i in range(n)]
         self.nodes += [Node(None, 0, self, sm.clone(), addr=str(k), join="0") for k in range(n, n + spares)]
 
     def start(self, hb, offsets):
@@ -626,6 +626,10 @@ class Node:
         self.tally()
 
     # --- housekeeping
+    def stable(self, eid, out):
+        """Every member other than the evicted ones (`out`) holds eid."""
+        return is_stable(eid, self.known, self.i, out)
+
     def compact(self):
         """Fold the longest stable canonical prefix; folded events leave the store, and so do gone
         ones on the way. Then settle pending events: drop the settled ones, and deliver those whose
@@ -642,7 +646,7 @@ class Node:
                 passed.append(eid)
                 continue
             # a pending vote that hasn't seen ev may still make it void
-            if not is_stable(eid, self.known, self.i, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
+            if not self.stable(eid, out) or any(ev.seq > p.get(ev.author, ev.seq) for p in pending):
                 break
             self.ledger.fold(eid)
             self.fseq[ev.author] = max(self.fseq.get(ev.author, 0), ev.seq)  # each of an author's events descends from the last

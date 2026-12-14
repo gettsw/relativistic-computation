@@ -33,6 +33,7 @@ class Transport:
         self.set(base, jitter, loss)
         self.sent = self.dropped = self.blocked = self.bytes = 0
         self.kinds, self.series = Counter(), Counter()  # per message kind; msgs per 100 ms bucket
+        self.kind_bytes = Counter()
         self.cut = None
         self.tap = None  # tap(msg, src, dst, kind): sees every send, for external accounting
 
@@ -45,6 +46,7 @@ class Transport:
         self.sent += 1
         self.bytes += size
         self.kinds[kind] += 1
+        self.kind_bytes[kind] += size
         self.series[int(self.sim.t // 100)] += 1
         if self.cut and self.cut(src, dst):
             self.blocked += 1
