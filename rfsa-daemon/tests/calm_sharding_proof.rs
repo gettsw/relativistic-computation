@@ -466,7 +466,7 @@ fn run_global_wan(n: usize, ops_per_node: usize) -> (f64, i64) {
     }
 
     // Identical termination predicate to sharded: every daemon delivered, unstable == 0, identical state & tips.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(10 * n as u64); // guard only: Windows runners are ~10x slower
     loop {
         let st: Vec<Value> = ds.iter_mut().map(Daemon::state).collect();
         let all_ok = st.iter().all(|x| {
@@ -542,7 +542,7 @@ fn run_sharded_wan_native(n: usize, ops_per_node: usize) -> (f64, i64, usize) {
     }
 
     // Converge purely via daemon-native cross-shard UDP receipts (no harness relay!)
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(10 * n as u64); // guard only: Windows runners are ~10x slower
     loop {
         let mut all_ok = true;
         for (s, ds) in shards.iter_mut().enumerate() {
@@ -577,11 +577,23 @@ fn run_sharded_wan_native(n: usize, ops_per_node: usize) -> (f64, i64, usize) {
     (elapsed_ms, total_sum, xshard_count)
 }
 
+/// CI-sized: conservation and native cross-shard convergence under WAN delay and loss.
 #[test]
 fn sharded_daemons_vs_global_under_wan_delay_and_loss() {
+    wan_sweep(&[6, 12], 1);
+}
+
+/// The full EXP-WAN-SHARD sweep behind the README numbers (minutes; ~9 on a Windows runner):
+///   cargo test --release --test calm_sharding_proof wan_sweep_benchmark -- --ignored --nocapture
+#[test]
+#[ignore]
+fn wan_sweep_benchmark() {
+    wan_sweep(&[6, 12, 18, 24, 30], 3);
+}
+
+fn wan_sweep(sizes: &[usize], trials: usize) {
     let ops_per_node = 30;
-    let trials = 3;
-    for n in [6usize, 12usize, 18usize, 24usize, 30usize] {
+    for &n in sizes {
         let mut g_times = Vec::with_capacity(trials);
         let mut s_times = Vec::with_capacity(trials);
         let mut x_cnt_last = 0usize;

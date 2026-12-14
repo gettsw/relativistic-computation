@@ -123,9 +123,18 @@ impl Drop for Dirs {
 pub fn setup(name: &str, n: usize) -> (String, Dirs) {
     // free for TCP and UDP alike: with --evict or --join a daemon binds both (Windows reserves some
     // TCP ranges, so a port free for UDP alone can fail with os error 10013)
+    // Ports are released before the daemons bind them, so a parallel setup() could be handed the
+    // same just-freed port (os error 98 in CI); never give out a port twice in this process.
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     let both = || loop {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let mut given = GIVEN.lock().unwrap();
+        if given.contains(&port) {
+            continue;
+        }
         if let Ok(udp) = std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+            given.push(port);
             return (tcp, udp);
         }
     };
