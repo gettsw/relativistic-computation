@@ -19,6 +19,8 @@ jobs:
           python-version: "3.12"
       # the reference still reproduces contract_golden.json (stdlib only, no installs)
       - run: python -m rfsa_sim.contract
+      # children arriving before parents: held in pending, delivered parent first, never stuck
+      - run: python -m pip install --quiet pytest && python -m pytest rfsa_sim/tests/test_orphan_buffer.py -q
       # seeded simulation, so deterministic: v0.2 loses nothing, stays consistent, and keeps a
       # lower p99 than Raft under 10% and 15% loss
       - run: python -m pip install --quiet numpy
@@ -56,6 +58,7 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           python tests/test_daemon_chaos.py rfsa-daemon/target/debug/rfsa-daemon --secs 3
+      # also --max-unstable over the socket / named pipe: a retry burst gets "busy", healing resumes writes
       - name: Python client against a live daemon
         run: python rfsa-client/test_client.py rfsa-daemon/target/debug/rfsa-daemon${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: Build the client package

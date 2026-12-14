@@ -56,6 +56,72 @@ async def main(exe):
         proc.kill()
 
 
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def pipe(port, data):
+    return rf"\\.\pipe\rfsa-test-{port}" if os.name == "nt" else os.path.join(data, "rfsa.sock")
+
+
+async def connect(path):
+    for _ in range(100):
+        try:
+            return await Client.connect(path)
+        except OSError:
+            await asyncio.sleep(0.05)
+    raise SystemExit("daemon socket never appeared")
+
+
+async def backpressure(exe):
+    """--max-unstable over the socket: node 0 starts before its peer exists, so nothing it writes
+    can become final; a burst of retries past the cap is refused with "busy". Once node 1 starts
+    (the partition heals) the backlog folds and the same client's writes go through again."""
+    ports, cap = [free_port(), free_port()], 5
+    peers = ",".join(f"127.0.0.1:{p}" for p in ports)
+    datas = [tempfile.mkdtemp(prefix=f"rfsa-bp{i}-") for i in range(2)]
+    paths = [pipe(p, d) for p, d in zip(ports, datas)]
+
+    def spawn(i):
+        args = ["--id", str(i), "--peers", peers, "--data", datas[i], "--accounts", "a=0",
+                "--socket", paths[i], "--max-unstable", str(cap)]
+        return subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL)
+
+    procs = [spawn(0)]
+    try:
+        async with await connect(paths[0]) as c:
+            busy = 0
+            for k in range(50):  # a client retrying flat out
+                try:
+                    await c.write("deposit", "a", 1)
+                    assert k < cap, f"write {k} accepted past --max-unstable {cap}"
+                except RfsaError as e:
+                    assert str(e).startswith("busy"), e
+                    busy += 1
+            assert busy == 50 - cap, busy
+            s = await c.state()
+            assert s["state"] == {"a": cap} and s["checkpoint"] == {"a": 0}, s  # rejected writes left no trace
+
+            procs.append(spawn(1))  # the peer appears: node 0's backlog can become final
+            for _ in range(100):
+                if (await c.state())["checkpoint"] == {"a": cap}:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError(f"backlog never drained: {await c.state()}")
+            await c.write("deposit", "a", 1)  # same process, same connection: accepted again
+            await c.shutdown()
+        assert procs[0].wait(5) == 0
+        print("rfsa-client backpressure OK")
+    finally:
+        for p in procs:
+            p.kill()
+
+
 if __name__ == "__main__":
     # absolute: newer Pythons on Windows won't launch a bare relative path like a/b/daemon.exe
-    asyncio.run(main(os.path.abspath(sys.argv[1])))
+    exe = os.path.abspath(sys.argv[1])
+    asyncio.run(main(exe))
+    asyncio.run(backpressure(exe))
