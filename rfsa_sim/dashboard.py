@@ -19,7 +19,7 @@ import random
 from collections import Counter, deque
 
 from .benchmarks.jitter_test import ACCOUNTS, CALM, Raft
-from .core.ledger import apply_entry
+from .core.ledger import BankLedger, apply_entry
 from .core.node import Cluster
 from .core.transport import Sim, Transport
 
@@ -57,7 +57,7 @@ class Engine:
                 del copies[oid]
                 self._mark(oid, "dur")
 
-        self.cl = Cluster(n, self.sim, self.nets[0], ACCOUNTS, 0.0, 200.0, hook)
+        self.cl = Cluster(n, self.sim, self.nets[0], BankLedger(ACCOUNTS), 0.0, 200.0, hook)
         self.cl.start(50.0, [(self.rng.uniform(0, 50), self.rng.uniform(0, 50)) for _ in range(n)])
         for nd in self.cl.nodes:
             self._watch_folds(nd)
@@ -84,14 +84,15 @@ class Engine:
 
         def wrapped(eid):
             ent = led.live[eid]
-            ok = apply_entry(dict(led.base), ent)
+            op = ent[3] or {}  # None: a vote or a voided write
+            ok = not op or apply_entry(dict(led.base), (0, 0, 0, op["op"], op["acct"], op.get("amt", 0)))
             oid = nd.store[eid].payload["id"]
             fold(eid)
             if ent[1] == nd.i and oid in self.ops:
                 o = self.ops[oid]
                 o["final"] = ok
                 self._mark(oid, "fin")
-                if ent[3] == "withdraw_if":
+                if op.get("op") == "withdraw_if":
                     self.cond_final += 1
                     self.reversals += ok != o["tent"]
 
