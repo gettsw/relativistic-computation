@@ -43,7 +43,7 @@ def test_parent_arriving_late_is_waited_for():
     sim, cl, e1, e2, order = chain(lambda k, s, d, nth: 30 if (k, s, d, nth) == ("event", 0, 1, 0) else 1)
     b = cl.nodes[1]
     sim.run(5)
-    assert e2.id in b.pending and e1.id not in b.delivered and order == []
+    assert e2.id in b.pending and e1.id not in b.store and order == []
     sim.run(40)
     assert order == [e1.id, e2.id] and not b.pending
     assert cl.stats["fetch_requests"] == 0  # e1 came on its own, before the fetch timer

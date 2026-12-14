@@ -51,7 +51,7 @@ fn tagger(key: &PeerKey, from: &str, bytes: &[u8]) -> PeerKey {
 }
 
 /// `bytes` from `from`, behind an HMAC-SHA256 tag and a `(boot_id, pkt_seq)` replay header.
-fn seal_frame(key: &PeerKey, from: &str, boot_id: u64, pkt_seq: u64, bytes: &[u8]) -> Vec<u8> {
+pub fn seal_frame(key: &PeerKey, from: &str, boot_id: u64, pkt_seq: u64, bytes: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(NONCE_HDR + bytes.len());
     framed.extend_from_slice(&boot_id.to_le_bytes());
     framed.extend_from_slice(&pkt_seq.to_le_bytes());

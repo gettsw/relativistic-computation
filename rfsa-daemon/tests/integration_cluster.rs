@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::{converge, setup, Daemon};
 use rfsa_daemon::core::event::CausalEvent;
 use rfsa_daemon::core::node::Msg;
+use rfsa_daemon::net::{peer_key, seal_frame};
 use serde_json::{json, Value};
 
 #[test]
@@ -473,11 +474,15 @@ fn duplicate_event_after_crash_is_not_reapplied() {
         let addrs: Vec<&str> = peers.split(',').collect();
         let node1 = std::net::UdpSocket::bind(addrs[1]).unwrap();
         let ev = CausalEvent::new(1, 1, 1, vec![], json!({"op": "deposit", "acct": "a", "amt": 5}));
-        let dgram = serde_json::to_vec(&Msg::Event(ev)).unwrap();
+        let json = serde_json::to_vec(&Msg::Event(ev)).unwrap();
+        let key = peer_key(std::fs::read_to_string(common::KEY).unwrap().trim().as_bytes());
+        // sealed like a real peer's; each send is a new packet (a retransmit), so only the event's id
+        // can catch the duplicate: the replay guard is per packet and forgotten at a restart
+        let dgram = |pkt: u64| seal_frame(&key, addrs[1], 1, pkt, &json);
         let args = ["--checkpoint", checkpoint];
         let mut d = Daemon::spawn(0, &peers, &dirs[0], &args);
         d.write("deposit", "b", 1); // node 0's own seq 1
-        node1.send_to(&dgram, addrs[0]).unwrap();
+        node1.send_to(&dgram(1), addrs[0]).unwrap();
         let t0 = Instant::now();
         while d.state()["delivered"] != 2 {
             assert!(t0.elapsed() < Duration::from_secs(2), "{name}: event never delivered");
@@ -489,8 +494,8 @@ fn duplicate_event_after_crash_is_not_reapplied() {
 
         let mut d = Daemon::spawn(0, &peers, &dirs[0], &args);
         assert_eq!(d.state()["state"], json!({"a": 105, "b": 101}), "{name}: lost in the crash");
-        for _ in 0..3 {
-            node1.send_to(&dgram, addrs[0]).unwrap(); // late retransmits of the same event
+        for pkt in 2..5 {
+            node1.send_to(&dgram(pkt), addrs[0]).unwrap(); // late retransmits of the same event
         }
         d.write("deposit", "b", 1); // node 0's own seq 2
         sleep(Duration::from_millis(200));
