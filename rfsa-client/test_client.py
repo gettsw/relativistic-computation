@@ -83,9 +83,12 @@ async def backpressure(exe):
     peers = ",".join(f"127.0.0.1:{p}" for p in ports)
     datas = [tempfile.mkdtemp(prefix=f"rfsa-bp{i}-") for i in range(2)]
     paths = [pipe(p, d) for p, d in zip(ports, datas)]
+    key = os.path.join(datas[0], "cluster.key")  # both nodes need the same one
+    with open(key, "w") as f:
+        f.write(secrets.token_hex(32))
 
     def spawn(i):
-        args = ["--id", str(i), "--peers", peers, "--data", datas[i], "--accounts", "a=0",
+        args = ["--id", str(i), "--peers", peers, "--data", datas[i], "--key-file", key, "--accounts", "a=0",
                 "--socket", paths[i], "--max-unstable", str(cap)]
         return subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL)
 
