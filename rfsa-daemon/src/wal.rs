@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 #[serde(untagged)]
 pub enum Entry {
     Folded { folded: Key },
+    XShardAck { xshard_ack: String },
     Event(CausalEvent),
 }
 
@@ -73,6 +74,11 @@ impl EventLog {
     /// Everything up to `key` in canonical order has folded.
     pub fn folded(&mut self, key: &Key) {
         self.write(&serde_json::json!({"folded": key}));
+    }
+
+    /// Outbound cross-shard transfer `tx_id` was acknowledged by the destination shard.
+    pub fn xshard_ack(&mut self, tx_id: &str) {
+        self.write(&serde_json::json!({"xshard_ack": tx_id}));
     }
 
     fn write<T: Serialize>(&mut self, line: &T) {

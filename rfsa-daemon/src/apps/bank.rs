@@ -16,12 +16,23 @@ const MAX_AMT: i64 = 1_000_000_000_000;
 #[serde(transparent)]
 pub struct BankLedger(pub Balances);
 
-/// {"op": "deposit" | "withdraw" | "withdraw_if", "acct": NAME, "amt": N}
+/// Cross-shard destination for a debit: credit `acct` on one of the destination shard's `to` peers.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct XShardTarget {
+    pub to: Vec<String>,
+    pub acct: String,
+}
+
+/// {"op": "deposit" | "withdraw" | "withdraw_if", "acct": NAME, "amt": N, ["xshard": ...], ["tx_id": ...]}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BankOp {
     pub op: Kind,
     pub acct: String,
     pub amt: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xshard: Option<XShardTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -43,6 +54,14 @@ impl StateMachine for BankLedger {
         if !(0..=MAX_AMT).contains(&op.amt) {
             return Err(io::Error::other(format!("amt must be 0..={MAX_AMT}")));
         }
+        if let Some(x) = &op.xshard {
+            if !matches!(op.op, Kind::WithdrawIf | Kind::Withdraw) {
+                return Err(io::Error::other("xshard requires withdraw or withdraw_if"));
+            }
+            if x.to.is_empty() || x.acct.is_empty() {
+                return Err(io::Error::other("xshard needs destination peers and acct"));
+            }
+        }
         Ok(())
     }
 
@@ -62,5 +81,22 @@ impl StateMachine for BankLedger {
     /// The simulator's cost model, which contract_golden.json pins: 16 bytes per account.
     fn wire_size(&self) -> usize {
         16 * self.0.len()
+    }
+
+    fn is_monotonic(&self, op: &BankOp) -> bool {
+        matches!(op.op, Kind::Deposit)
+    }
+
+    fn partition_key(&self, op: &BankOp) -> Option<String> {
+        Some(op.acct.clone())
+    }
+
+    fn xshard_target(&self, op: &BankOp) -> Option<(Vec<String>, serde_json::Value)> {
+        let x = op.xshard.as_ref()?;
+        Some((x.to.clone(), serde_json::json!({"op": "deposit", "acct": x.acct, "amt": op.amt})))
+    }
+
+    fn dedup_id<'a>(&self, op: &'a BankOp) -> Option<&'a str> {
+        op.tx_id.as_deref()
     }
 }

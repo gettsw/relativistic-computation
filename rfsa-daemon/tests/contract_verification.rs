@@ -43,6 +43,7 @@ impl Net for ScriptNet {
             Msg::Fetch(pid) | Msg::Hello(pid) => json!(pid),
             // the bank ledger's snapshot is its balances as JSON
             Msg::Snapshot(s) => json!([s.epoch, serde_json::from_slice::<Value>(&s.base).unwrap()]),
+            Msg::XShardCredit { tx_id, .. } | Msg::XShardAck(tx_id) => json!(tx_id),
         };
         let fate = if cut {
             "cut"
